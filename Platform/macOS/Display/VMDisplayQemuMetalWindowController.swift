@@ -35,7 +35,7 @@ class VMDisplayQemuMetalWindowController: VMDisplayQemuWindowController {
     private var displaySize: CGSize = .zero
     private var isDisplaySizeDynamic: Bool = false
     private var isFullScreen: Bool = false
-    private let minDynamicSize = CGSize(width: 800, height: 600)
+    private static let minDynamicSize = CGSize(width: 800, height: 600)
     private let resizeDebounceSecs: Double = 1
     private let resizeTimeoutSecs: Double = 5
     private var debounceResize: DispatchWorkItem?
@@ -325,18 +325,23 @@ extension VMDisplayQemuMetalWindowController {
     }
 
     private func contentMinSize(in window: NSWindow, for displaySize: CGSize) -> CGSize {
-        let currentScreenScale = window.screen?.backingScaleFactor ?? 1.0
-        let nativeScale = displayConfig!.isNativeResolution ? 1.0 : currentScreenScale
-        let minScaledSize = CGSize(width: displaySize.width * nativeScale / currentScreenScale, height: displaySize.height * nativeScale / currentScreenScale)
-        guard let screenSize = window.screen?.visibleFrame.size else {
-            return minScaledSize
+        let pixelsPerPoint = displayConfig!.isNativeResolution ? window.backingScaleFactor : 1
+        let limit = window.screen.map { window.contentRect(forFrameRect: $0.visibleFrame).size }
+        return Self.minimumContentSize(for: displaySize, dynamic: false, pixelsPerPoint: pixelsPerPoint, limit: limit)
+    }
+
+    static func minimumContentSize(for displaySize: CGSize, dynamic: Bool, pixelsPerPoint: CGFloat, limit: CGSize?) -> CGSize {
+        // Both minimums are in guest pixels. AppKit constrains window content in points.
+        let pixels = dynamic ? minDynamicSize : displaySize
+        let minimum = CGSize(width: pixels.width / pixelsPerPoint, height: pixels.height / pixelsPerPoint)
+        guard let limit = limit, limit.width > 0, limit.height > 0 else {
+            return minimum
         }
-        let excessSize = window.frameRect(forContentRect: .zero).size
-        // if the window is larger than our host screen, shrink the min size allowed
-        let widthScale = (screenSize.width - excessSize.width) / displaySize.width
-        let heightScale = (screenSize.height - excessSize.height) / displaySize.height
-        let scale = min(min(widthScale, heightScale), 1.0)
-        return CGSize(width: displaySize.width * scale, height: displaySize.height * scale)
+        if dynamic {
+            return CGSize(width: min(minimum.width, limit.width), height: min(minimum.height, limit.height))
+        }
+        let scale = min(limit.width / minimum.width, limit.height / minimum.height, 1)
+        return CGSize(width: minimum.width * scale, height: minimum.height * scale)
     }
 
     static func dynamicWindowFrame(_ proposed: CGRect, visibleFrame: CGRect?, decorationSize: CGSize) -> CGRect {
@@ -378,9 +383,8 @@ extension VMDisplayQemuMetalWindowController {
             let frame = Self.dynamicWindowFrame(windowRect, visibleFrame: window.screen?.visibleFrame,
                                                 decorationSize: window.frameRect(forContentRect: .zero).size)
             let needsScaling = frame.size != windowRect.size
-            let limit = needsScaling ? window.contentRect(forFrameRect: frame).size : minDynamicSize
-            window.contentMinSize = NSSize(width: min(minDynamicSize.width, limit.width),
-                                           height: min(minDynamicSize.height, limit.height))
+            let limit = needsScaling ? window.contentRect(forFrameRect: frame).size : nil
+            window.contentMinSize = Self.minimumContentSize(for: size, dynamic: true, pixelsPerPoint: currentScreenScale / nativeScale, limit: limit)
             window.contentResizeIncrements = NSSize(width: 1, height: 1)
             window.setFrame(frame, display: false, animate: false)
             if needsScaling {
@@ -590,22 +594,37 @@ extension VMDisplayQemuMetalWindowController: VMMetalViewInputDelegate {
         self.window?.subtitle = defaultSubtitle
     }
     
+    static func guestPosition(for point: CGPoint, viewSize: CGSize, drawableSize: CGSize, displaySize: CGSize,
+                              viewportScale: CGFloat, viewportOrigin: CGPoint) -> CGPoint? {
+        guard viewSize.width > 0, viewSize.height > 0, drawableSize.width > 0, drawableSize.height > 0,
+              displaySize.width > 0, displaySize.height > 0, viewportScale > 0 else {
+            return nil
+        }
+        // Convert AppKit's bottom-left origin to the drawable's top-left origin.
+        let x = point.x * drawableSize.width / viewSize.width
+        let y = (viewSize.height - point.y) * drawableSize.height / viewSize.height
+        // CocoaSpice centers the scaled display, then offsets it in drawable pixels.
+        let left = (drawableSize.width - displaySize.width * viewportScale) / 2 + viewportOrigin.x
+        let top = (drawableSize.height - displaySize.height * viewportScale) / 2 + viewportOrigin.y
+        return CGPoint(x: min(max((x - left) / viewportScale, 0), displaySize.width - 1),
+                       y: min(max((y - top) / viewportScale, 0), displaySize.height - 1))
+    }
+
     func mouseMove(absolutePoint: CGPoint, buttonMask: CSInputButton) {
-        guard let window = self.window else { return }
+        guard window != nil, let metalView = metalView, let renderer = renderer, let display = vmDisplay else { return }
         guard let vmInput = vmInput, !vmInput.serverModeCursor else {
             logger.trace("requesting client mode cursor")
             qemuVM.requestInputTablet(true)
             return
         }
-        let currentScreenScale = window.screen?.backingScaleFactor ?? 1.0
-        let viewportScale = renderer?.viewportScale ?? 1.0
-        let frameSize = metalView.frame.size
-        let newX = absolutePoint.x * currentScreenScale / viewportScale
-        let newY = (frameSize.height - absolutePoint.y) * currentScreenScale / viewportScale
-        let point = CGPoint(x: newX, y: newY)
-        logger.trace("move cursor: cocoa (\(absolutePoint.x), \(absolutePoint.y)), native (\(newX), \(newY))")
-        vmInput.sendMousePosition(buttonMask, absolutePoint: point, forMonitorID: vmDisplay?.monitorID ?? 0)
-        vmDisplay?.cursor?.move(to: point) // required to show cursor on screen
+        guard let point = Self.guestPosition(for: absolutePoint, viewSize: metalView.bounds.size,
+                                             drawableSize: metalView.drawableSize, displaySize: display.displaySize,
+                                             viewportScale: renderer.viewportScale, viewportOrigin: renderer.viewportOrigin) else {
+            return
+        }
+        logger.trace("move cursor: cocoa (\(absolutePoint.x), \(absolutePoint.y)), native (\(point.x), \(point.y))")
+        vmInput.sendMousePosition(buttonMask, absolutePoint: point, forMonitorID: display.monitorID)
+        display.cursor?.move(to: point) // required to show cursor on screen
     }
     
     func mouseMove(relativePoint: CGPoint, buttonMask: CSInputButton) {

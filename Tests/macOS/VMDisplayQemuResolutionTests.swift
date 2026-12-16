@@ -52,4 +52,54 @@ final class VMDisplayQemuResolutionTests: XCTestCase {
             XCTAssertEqual(frame, proposed)
         }
     }
+
+    func testFixedRetinaMinimumUsesPointsBeforeFittingToScreen() {
+        let guest = CGSize(width: 1920, height: 1080)
+        let available = CGSize(width: 1512, height: 844)
+        let size = VMDisplayQemuMetalWindowController.minimumContentSize(for: guest, dynamic: false, pixelsPerPoint: 2, limit: available)
+        XCTAssertEqual(size, CGSize(width: 960, height: 540))
+        let small = CGSize(width: 800, height: 480)
+        let fitted = VMDisplayQemuMetalWindowController.minimumContentSize(for: guest, dynamic: false, pixelsPerPoint: 2, limit: small)
+        XCTAssertEqual(fitted, CGSize(width: 800, height: 450))
+    }
+
+    func testDynamicMinimumIsInGuestPixels() {
+        let guest = CGSize(width: 1920, height: 1080)
+        let standard = VMDisplayQemuMetalWindowController.minimumContentSize(for: guest, dynamic: true, pixelsPerPoint: 1, limit: nil)
+        let retina = VMDisplayQemuMetalWindowController.minimumContentSize(for: guest, dynamic: true, pixelsPerPoint: 2, limit: nil)
+        XCTAssertEqual(standard, CGSize(width: 800, height: 600))
+        XCTAssertEqual(retina, CGSize(width: 400, height: 300))
+        let limit = CGSize(width: 360, height: 700)
+        let fitted = VMDisplayQemuMetalWindowController.minimumContentSize(for: guest, dynamic: true, pixelsPerPoint: 2, limit: limit)
+        XCTAssertEqual(fitted, CGSize(width: 360, height: 300))
+    }
+
+    func testLetterboxedRetinaPointerUsesGuestCoordinates() {
+        func guestPoint(_ x: CGFloat, _ y: CGFloat) -> CGPoint? {
+            VMDisplayQemuMetalWindowController.guestPosition(for: CGPoint(x: x, y: y),
+                                                            viewSize: CGSize(width: 1512, height: 945),
+                                                            drawableSize: CGSize(width: 3024, height: 1890),
+                                                            displaySize: CGSize(width: 1920, height: 1080),
+                                                            viewportScale: 1.575, viewportOrigin: .zero)
+        }
+        XCTAssertEqual(guestPoint(756, 472.5), CGPoint(x: 960, y: 540))
+        XCTAssertEqual(guestPoint(0, 945), .zero)
+        XCTAssertEqual(guestPoint(1512, 0), CGPoint(x: 1919, y: 1079))
+    }
+
+    func testPillarboxedPointerAndViewportOffset() {
+        let size = CGSize(width: 1200, height: 600)
+        let point = VMDisplayQemuMetalWindowController.guestPosition(for: CGPoint(x: 650, y: 265),
+                                                                    viewSize: size, drawableSize: size,
+                                                                    displaySize: CGSize(width: 800, height: 600),
+                                                                    viewportScale: 1, viewportOrigin: CGPoint(x: 50, y: 35))
+        XCTAssertEqual(point, CGPoint(x: 400, y: 300))
+    }
+
+    func testPointerIgnoresUninitializedViewport() {
+        let size = CGSize(width: 800, height: 600)
+        let point = VMDisplayQemuMetalWindowController.guestPosition(for: .zero, viewSize: size, drawableSize: size,
+                                                                    displaySize: size, viewportScale: 0, viewportOrigin: .zero)
+        XCTAssertNil(point)
+    }
 }

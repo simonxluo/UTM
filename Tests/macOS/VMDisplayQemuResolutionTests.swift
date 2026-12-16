@@ -102,4 +102,24 @@ final class VMDisplayQemuResolutionTests: XCTestCase {
                                                                     displaySize: size, viewportScale: 0, viewportOrigin: .zero)
         XCTAssertNil(point)
     }
+
+    func testWindowAlreadyMatchesGuest() {
+        let size = CGSize(width: 1512, height: 844)
+        XCTAssertNil(VMDisplayQemuMetalWindowController.requestedGuestSize(for: size, pixelsPerPoint: 1, current: size))
+        let retina = CGSize(width: 3024, height: 1688)
+        XCTAssertNil(VMDisplayQemuMetalWindowController.requestedGuestSize(for: size, pixelsPerPoint: 2, current: retina))
+    }
+
+    func testFinalSizeUsesBackingPixels() {
+        let content = CGSize(width: 960, height: 540.5)
+        let target = VMDisplayQemuMetalWindowController.requestedGuestSize(for: content, pixelsPerPoint: 2, current: .zero)
+        XCTAssertEqual(target, CGSize(width: 1920, height: 1081))
+    }
+
+    func testEmptyContentDoesNotRequestGuestMode() {
+        let current = CGSize(width: 1512, height: 844)
+        for size in [CGSize.zero, CGSize(width: 0, height: 844), CGSize(width: 1512, height: -1)] {
+            XCTAssertNil(VMDisplayQemuMetalWindowController.requestedGuestSize(for: size, pixelsPerPoint: 2, current: current))
+        }
+    }
 }

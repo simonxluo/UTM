@@ -24,6 +24,10 @@ class VMMetalView: MTKView {
     private(set) var isMouseCaptured = false
     private(set) var isFirstResponder = false
     private(set) var isMouseInWindow = false
+    private var hidesHostCursor = false
+    private var controlTaps = ControlTaps()
+    private var cursorRing: CALayer?
+    private var endCursorReveal: DispatchWorkItem?
     @Setting("HandleInitialClick") private var isHandleInitialClick: Bool = false
     @Setting("IsCtrlCmdSwapped") private var isCtrlCmdSwapped = false
     @Setting("IsCmdOptSwapped") private var isCmdOptSwapped = false
@@ -80,17 +84,16 @@ class VMMetalView: MTKView {
     
     override func becomeFirstResponder() -> Bool {
         isFirstResponder = true
-        if isMouseInWindow {
-            NSCursor.tryHide()
-        }
+        updateHostCursor()
         return super.becomeFirstResponder()
     }
     
     override func resignFirstResponder() -> Bool {
         isFirstResponder = false
-        NSCursor.tryUnhide()
+        revealHostCursor()
         if let lastKeyDown = lastKeyDown {
             inputDelegate?.keyUp(scanCode: lastKeyDown)
+            self.lastKeyDown = nil
         }
         if lastModifiers.containsSpecialKeys {
             sendModifiers(lastModifiers, press: false)
@@ -105,7 +108,9 @@ class VMMetalView: MTKView {
         if let oldTrackingArea = wholeTrackingArea {
             logger.debug("remove old tracking area: \(oldTrackingArea.rect)")
             removeTrackingArea(oldTrackingArea)
-            NSCursor.tryUnhide()
+            if !isMouseCaptured {
+                setHostCursorHidden(false)
+            }
         }
         wholeTrackingArea = trackingArea
         addTrackingArea(trackingArea)
@@ -115,15 +120,14 @@ class VMMetalView: MTKView {
     override func mouseEntered(with event: NSEvent) {
         logger.debug("mouse entered (first responder: \(isFirstResponder))")
         isMouseInWindow = true
-        if isFirstResponder {
-            NSCursor.tryHide()
-        }
+        updateHostCursor()
     }
     
     override func mouseExited(with event: NSEvent) {
         logger.debug("mouse exited")
         isMouseInWindow = false
-        NSCursor.tryUnhide()
+        cancelCursorReveal()
+        updateHostCursor()
     }
     
     override func mouseDown(with event: NSEvent) {
@@ -170,6 +174,7 @@ class VMMetalView: MTKView {
     }
     
     override func keyDown(with event: NSEvent) {
+        controlTaps = ControlTaps()
         // Repeats are forwarded as more key presses, the way a real keyboard's typematic
         // repeat does: QEMU's PS/2 keyboard does not repeat by itself, and USB/virtio
         // keyboards ignore a press of a key that is already down.
@@ -190,6 +195,13 @@ class VMMetalView: MTKView {
     override func flagsChanged(with event: NSEvent) {
         let modifiers = event.modifierFlags
         logger.trace("modifers: \(modifiers)")
+        if !isMouseCaptured && hasCursorFocus && isMouseInWindow && lastKeyDown == nil && NSEvent.pressedMouseButtons == 0 {
+            if controlTaps.update(from: lastModifiers, to: modifiers, at: event.timestamp, interval: NSEvent.doubleClickInterval) {
+                revealHostCursor(temporarily: true)
+            }
+        } else {
+            controlTaps = ControlTaps()
+        }
         if let shouldUseCmdOptForCapture = inputDelegate?.shouldUseCmdOptForCapture {
             let captureKeyPressed: Bool
             if shouldUseCmdOptForCapture {
@@ -303,14 +315,21 @@ class VMMetalView: MTKView {
             inputDelegate?.mouseMove(relativePoint: CGPoint(x: event.deltaX, y: -event.deltaY),
                                      buttonMask: NSEvent.pressedMouseButtons.inputButtons())
         } else {
+            if !hidesHostCursor && endCursorReveal == nil {
+                updateHostCursor()
+            }
             let location = event.locationInWindow
             let converted = convert(location, from: nil)
+            if cursorRing != nil {
+                showCursorRing(at: converted)
+            }
             inputDelegate?.mouseMove(absolutePoint: converted,
                                      buttonMask: NSEvent.pressedMouseButtons.inputButtons())
         }
     }
     
     override func scrollWheel(with event: NSEvent) {
+        controlTaps = ControlTaps()
         guard event.deltaY != 0 else { return }
         logger.trace("scroll: \(event.deltaY)")
         inputDelegate?.mouseScroll(dy: event.deltaY,
@@ -335,6 +354,7 @@ class VMMetalView: MTKView {
     /// otherwise see it pressed before the move, and released again by the next move without it.
     /// - Parameter event: Mouse event to take the location from
     private func sendAbsolutePosition(for event: NSEvent) {
+        controlTaps = ControlTaps()
         guard !isMouseCaptured else {
             return
         }
@@ -368,7 +388,8 @@ extension VMMetalView {
         CGAssociateMouseAndMouseCursorPosition(0)
         CGWarpMouseCursorPosition(screenCenter ?? .zero)
         isMouseCaptured = true
-        NSCursor.tryHide()
+        cancelCursorReveal()
+        setHostCursorHidden(true)
         CGSSetGlobalHotKeyOperatingMode(CGSMainConnectionID(), .disable)
         if isCapsLockKey {
             CapsLockRemapper.shared.apply()
@@ -378,10 +399,9 @@ extension VMMetalView {
     func releaseMouse() {
         logger.trace("release cursor")
         CGAssociateMouseAndMouseCursorPosition(1)
+        let wasCaptured = isMouseCaptured
         isMouseCaptured = false
-        if !isMouseInWindow {
-            NSCursor.tryUnhide()
-        }
+        revealHostCursor(temporarily: wasCaptured && hasCursorFocus)
         CGSSetGlobalHotKeyOperatingMode(CGSMainConnectionID(), .enable)
         if CapsLockRemapper.shared.isActive {
             // the physical release can arrive after the remap is gone, so never leave the guest holding Caps Lock
@@ -417,21 +437,101 @@ extension VMMetalView: NSAccessibilityGroup {
     }
 }
 
-private extension NSCursor {
-    private static var isCursorHidden: Bool = false
-    
-    static func tryHide() {
-        if !NSCursor.isCursorHidden {
-            NSCursor.hide()
-            NSCursor.isCursorHidden = true
+extension VMMetalView {
+    // Recognize complete taps without consuming the guest's key events.
+    struct ControlTaps {
+        private var pressedAt: TimeInterval?
+        private var firstTapAt: TimeInterval?
+
+        mutating func update(from previous: NSEvent.ModifierFlags, to current: NSEvent.ModifierFlags,
+                             at time: TimeInterval, interval: TimeInterval) -> Bool {
+            let keys: NSEvent.ModifierFlags = [.control, .option, .command, .shift, .function]
+            let before = previous.intersection(keys)
+            let after = current.intersection(keys)
+            if before.isEmpty && after == .control {
+                pressedAt = time
+            } else if before == .control && after.isEmpty, let start = pressedAt, time - start <= interval {
+                pressedAt = nil
+                if let first = firstTapAt, time - first <= interval {
+                    firstTapAt = nil
+                    return true
+                }
+                firstTapAt = time
+            } else {
+                self = ControlTaps()
+            }
+            return false
         }
     }
-    
-    static func tryUnhide() {
-        if NSCursor.isCursorHidden {
+
+    private var hasCursorFocus: Bool {
+        isFirstResponder && window?.isKeyWindow == true && !isHiddenOrHasHiddenAncestor
+    }
+
+    static func shouldHideHostCursor(focused: Bool, inside: Bool, captured: Bool, locating: Bool) -> Bool {
+        focused && (captured || (inside && !locating))
+    }
+
+    private func updateHostCursor() {
+        setHostCursorHidden(Self.shouldHideHostCursor(focused: hasCursorFocus, inside: isMouseInWindow,
+                                                      captured: isMouseCaptured, locating: endCursorReveal != nil))
+    }
+
+    // Balance only this view's hide calls when another VM window takes focus.
+    private func setHostCursorHidden(_ hidden: Bool) {
+        guard hidesHostCursor != hidden else { return }
+        hidesHostCursor = hidden
+        if hidden {
+            NSCursor.hide()
+        } else {
             NSCursor.unhide()
-            NSCursor.isCursorHidden = false
         }
+    }
+
+    // A layer above the Metal drawable stays visible even if the guest hides its
+    // pointer. Keep clicks on the view and avoid animating behind the mouse.
+    func showCursorRing(at point: CGPoint) {
+        guard let layer = layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if cursorRing == nil {
+            let ring = CALayer()
+            ring.bounds = CGRect(x: 0, y: 0, width: 44, height: 44)
+            ring.cornerRadius = 22
+            ring.borderWidth = 5
+            ring.borderColor = NSColor.black.cgColor
+            let highlight = CALayer()
+            highlight.frame = ring.bounds.insetBy(dx: 1, dy: 1)
+            highlight.cornerRadius = 21
+            highlight.borderWidth = 3
+            highlight.borderColor = NSColor.yellow.cgColor
+            ring.addSublayer(highlight)
+            layer.addSublayer(ring)
+            cursorRing = ring
+        }
+        cursorRing?.position = convertToLayer(point)
+    }
+
+    private func cancelCursorReveal() {
+        cursorRing?.removeFromSuperlayer()
+        cursorRing = nil
+        controlTaps = ControlTaps()
+        endCursorReveal?.cancel()
+        endCursorReveal = nil
+    }
+
+    private func revealHostCursor(temporarily: Bool = false) {
+        cancelCursorReveal()
+        setHostCursorHidden(false)
+        guard temporarily, let window = window else { return }
+        showCursorRing(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))
+        let end = DispatchWorkItem { [weak self] in
+            self?.cancelCursorReveal()
+            self?.updateHostCursor()
+        }
+        endCursorReveal = end
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: end)
     }
 }
 

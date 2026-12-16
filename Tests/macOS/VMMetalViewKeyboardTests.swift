@@ -70,4 +70,51 @@ final class VMMetalViewKeyboardTests: XCTestCase {
                        "the first press and each of the 3 repeats should be sent as a press")
         XCTAssertEqual(delegate.keyUps, [scanCodeA])
     }
+
+    func testHostCursorReappearsOnFocusLossOrRelease() {
+        XCTAssertTrue(VMMetalView.shouldHideHostCursor(focused: true, inside: true, captured: false, locating: false))
+        XCTAssertFalse(VMMetalView.shouldHideHostCursor(focused: false, inside: true, captured: false, locating: false))
+        XCTAssertFalse(VMMetalView.shouldHideHostCursor(focused: true, inside: true, captured: false, locating: true))
+        XCTAssertFalse(VMMetalView.shouldHideHostCursor(focused: true, inside: false, captured: false, locating: false))
+        XCTAssertTrue(VMMetalView.shouldHideHostCursor(focused: true, inside: true, captured: true, locating: true))
+    }
+
+    func testLocatorTracksThePointerAndIsRemovedOnFocusLoss() throws {
+        let view = VMMetalView(frame: CGRect(x: 0, y: 0, width: 320, height: 240), device: nil)
+        view.wantsLayer = true
+        let layer = try XCTUnwrap(view.layer)
+        let count = layer.sublayers?.count ?? 0
+        for point in [CGPoint(x: 70, y: 45), CGPoint(x: 300, y: 220)] {
+            view.showCursorRing(at: point)
+            XCTAssertEqual(layer.sublayers?.count, count + 1)
+            XCTAssertEqual(layer.sublayers?.last?.position, view.convertToLayer(point))
+        }
+        _ = view.resignFirstResponder()
+        XCTAssertEqual(layer.sublayers?.count ?? 0, count)
+    }
+
+    func testTwoControlTapsLocateOnlyOnSecondRelease() {
+        var taps = VMMetalView.ControlTaps()
+        XCTAssertFalse(taps.update(from: [], to: .control, at: 1, interval: 0.5))
+        XCTAssertFalse(taps.update(from: .control, to: [], at: 1.1, interval: 0.5))
+        XCTAssertFalse(taps.update(from: [], to: .control, at: 1.2, interval: 0.5))
+        XCTAssertTrue(taps.update(from: .control, to: [], at: 1.3, interval: 0.5))
+        XCTAssertFalse(taps.update(from: [], to: .control, at: 1.4, interval: 0.5))
+        XCTAssertFalse(taps.update(from: .control, to: [], at: 1.5, interval: 0.5))
+    }
+
+    func testControlChordsAndLongPressDoNotLocateCursor() {
+        for modifier: NSEvent.ModifierFlags in [.option, .command, .shift, .function] {
+            var taps = VMMetalView.ControlTaps()
+            let chord: NSEvent.ModifierFlags = [.control, modifier]
+            XCTAssertFalse(taps.update(from: [], to: .control, at: 1, interval: 0.5))
+            XCTAssertFalse(taps.update(from: .control, to: chord, at: 1.1, interval: 0.5))
+            XCTAssertFalse(taps.update(from: chord, to: .control, at: 1.2, interval: 0.5))
+            XCTAssertFalse(taps.update(from: .control, to: [], at: 1.3, interval: 0.5))
+            XCTAssertFalse(taps.update(from: [], to: .control, at: 1.4, interval: 0.5))
+            XCTAssertFalse(taps.update(from: .control, to: [], at: 1.5, interval: 0.5))
+            XCTAssertFalse(taps.update(from: [], to: .control, at: 1.6, interval: 0.5))
+            XCTAssertFalse(taps.update(from: .control, to: [], at: 2.3, interval: 0.5))
+        }
+    }
 }

@@ -141,6 +141,53 @@ final class VMDisplayQemuResolutionTests: XCTestCase {
         XCTAssertNil(VMDisplayQemuMetalWindowController.requestedGuestSize(for: size, pixelsPerPoint: 2, current: retina))
     }
 
+    func testFullScreenReconnectUsesCurrentViewInsteadOfSavedWindow() {
+        var saved = UTMRegistryEntry.Resolution()
+        saved.size = CGSize(width: 1440, height: 900)
+        for wasFullScreen in [false, true] {
+            saved.isFullscreen = wasFullScreen
+            XCTAssertEqual(VMDisplayQemuMetalWindowController.resolutionToRestore(saved, isFullScreen: true), .fitWindow)
+        }
+        XCTAssertEqual(VMDisplayQemuMetalWindowController.resolutionToRestore(nil, isFullScreen: true), .fitWindow)
+    }
+
+    func testWindowedRestoreHonorsLastWindowOrReentersFullScreen() {
+        var saved = UTMRegistryEntry.Resolution()
+        XCTAssertNil(VMDisplayQemuMetalWindowController.resolutionToRestore(nil, isFullScreen: false))
+        XCTAssertEqual(VMDisplayQemuMetalWindowController.resolutionToRestore(saved, isFullScreen: false), .fitWindow)
+        saved.size = CGSize(width: 1920, height: 1200)
+        XCTAssertEqual(VMDisplayQemuMetalWindowController.resolutionToRestore(saved, isFullScreen: false), .useSavedSize(saved.size))
+        saved.isFullscreen = true
+        XCTAssertEqual(VMDisplayQemuMetalWindowController.resolutionToRestore(saved, isFullScreen: false), .enterFullScreen)
+    }
+
+    func testFullScreenUsesViewSizeWhileLockedImageStaysLetterboxed() throws {
+        let view = CGSize(width: 1512, height: 949)
+        let locked = CGSize(width: 1440, height: 900)
+        let fitted = try XCTUnwrap(VMDisplayQemuMetalWindowController.fittedScale(for: locked, contentSize: view, backingScale: 2))
+        XCTAssertEqual(fitted * locked.height, 1890, accuracy: 0.001)
+        let full = try XCTUnwrap(VMDisplayQemuMetalWindowController.requestedGuestSize(for: view, pixelsPerPoint: 2, current: locked))
+        XCTAssertEqual(full, CGSize(width: 3024, height: 1898))
+        XCTAssertNil(VMDisplayQemuMetalWindowController.requestedGuestSize(for: view, pixelsPerPoint: 2, current: full))
+        let window = CGSize(width: 960, height: 600)
+        let restored = VMDisplayQemuMetalWindowController.requestedGuestSize(for: window, pixelsPerPoint: 2, current: full)
+        XCTAssertEqual(restored, CGSize(width: 1920, height: 1200))
+        XCTAssertEqual(VMDisplayQemuMetalWindowController.requestedGuestSize(for: view, pixelsPerPoint: 1, current: locked), view)
+    }
+
+    func testFullScreenRetryRequiresUnchangedGuestAndTarget() throws {
+        let view = CGSize(width: 1512, height: 949)
+        let locked = CGSize(width: 1440, height: 900)
+        let manual = CGSize(width: 1920, height: 1200)
+        let request = try XCTUnwrap(VMDisplayQemuMetalWindowController.guestResize(for: view, pixelsPerPoint: 2, current: locked))
+        XCTAssertEqual(VMDisplayQemuMetalWindowController.guestResize(for: view, pixelsPerPoint: 2, current: locked), request)
+        XCTAssertNil(VMDisplayQemuMetalWindowController.guestResize(for: view, pixelsPerPoint: 2, current: request.target))
+        XCTAssertNotEqual(VMDisplayQemuMetalWindowController.guestResize(for: view, pixelsPerPoint: 2, current: manual), request)
+        XCTAssertNotEqual(VMDisplayQemuMetalWindowController.guestResize(for: view, pixelsPerPoint: 1, current: locked), request)
+        let window = CGSize(width: 960, height: 600)
+        XCTAssertNotEqual(VMDisplayQemuMetalWindowController.guestResize(for: window, pixelsPerPoint: 2, current: locked), request)
+    }
+
     func testFinalSizeUsesBackingPixels() {
         let content = CGSize(width: 960, height: 540.5)
         let target = VMDisplayQemuMetalWindowController.requestedGuestSize(for: content, pixelsPerPoint: 2, current: .zero)

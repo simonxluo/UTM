@@ -1452,6 +1452,7 @@
 		7B1D0A6E5C3F4E2A9D8C1F04 /* UTMPasteboardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E9A6C2D8B4F4A17A5D0E6B9 /* UTMPasteboardTests.swift */; };
 		8E4C2B7A3D9F4A16B5E0C7D3 /* VMMetalViewKeyboardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D2A9C4E1B8F4E7A9C3D5B21 /* VMMetalViewKeyboardTests.swift */; };
 		9C7E4A1B2D3F4C5E8B6A0F13 /* VMDisplayAppleScreenshotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E3B9F2A1C4D4E7B8A5F0D21 /* VMDisplayAppleScreenshotTests.swift */; };
+		C5762BA845A4434B832DACF3 /* VMDisplayQemuResolutionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72FBD85DCC004EA7AD830D67 /* VMDisplayQemuResolutionTests.swift */; };
 		5C2E8F1A9D7B4C36B0A4E7D2 /* UTMAppleConfigurationAudioTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A4D1E7C3B6F4D58A2C8F0E1 /* UTMAppleConfigurationAudioTests.swift */; };
 /* End PBXBuildFile section */
 
@@ -2526,6 +2527,7 @@
 		3E9A6C2D8B4F4A17A5D0E6B9 /* UTMPasteboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMPasteboardTests.swift; sourceTree = "<group>"; };
 		6D2A9C4E1B8F4E7A9C3D5B21 /* VMMetalViewKeyboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMMetalViewKeyboardTests.swift; sourceTree = "<group>"; };
 		6E3B9F2A1C4D4E7B8A5F0D21 /* VMDisplayAppleScreenshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMDisplayAppleScreenshotTests.swift; sourceTree = "<group>"; };
+		72FBD85DCC004EA7AD830D67 /* VMDisplayQemuResolutionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMDisplayQemuResolutionTests.swift; sourceTree = "<group>"; };
 		9A4D1E7C3B6F4D58A2C8F0E1 /* UTMAppleConfigurationAudioTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMAppleConfigurationAudioTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -3681,6 +3683,7 @@
 				4F0B34177E894AFB81641614 /* VMLifecycleTests.swift */,
 				6D2A9C4E1B8F4E7A9C3D5B21 /* VMMetalViewKeyboardTests.swift */,
 				6E3B9F2A1C4D4E7B8A5F0D21 /* VMDisplayAppleScreenshotTests.swift */,
+				72FBD85DCC004EA7AD830D67 /* VMDisplayQemuResolutionTests.swift */,
 				12AB2C651C9F4C5999BC4D43 /* Scripting */,
 			);
 			path = macOS;
@@ -4563,6 +4566,7 @@
 				FE7624D79C054783853776EF /* VMLifecycleTests.swift in Sources */,
 				8E4C2B7A3D9F4A16B5E0C7D3 /* VMMetalViewKeyboardTests.swift in Sources */,
 				9C7E4A1B2D3F4C5E8B6A0F13 /* VMDisplayAppleScreenshotTests.swift in Sources */,
+				C5762BA845A4434B832DACF3 /* VMDisplayQemuResolutionTests.swift in Sources */,
 				F2A7C17B8AB34DA3B406450B /* UTMSnapshotManifestTests.swift in Sources */,
 				41421300977143369096FDC4 /* VMWizardStateTests.swift in Sources */,
 				F2D542A5BA01E404E3441F5C /* QEMUArgumentFragmentTests.swift in Sources */,

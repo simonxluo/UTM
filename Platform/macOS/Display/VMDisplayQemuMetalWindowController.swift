@@ -339,6 +339,24 @@ extension VMDisplayQemuMetalWindowController {
         return CGSize(width: displaySize.width * scale, height: displaySize.height * scale)
     }
 
+    static func dynamicWindowFrame(_ proposed: CGRect, visibleFrame: CGRect?, decorationSize: CGSize) -> CGRect {
+        guard let screen = visibleFrame,
+              proposed.width > screen.width || proposed.height > screen.height,
+              screen.width > decorationSize.width, screen.height > decorationSize.height,
+              proposed.width > decorationSize.width, proposed.height > decorationSize.height else {
+            return proposed
+        }
+        let width = proposed.width - decorationSize.width
+        let height = proposed.height - decorationSize.height
+        let scale = min((screen.width - decorationSize.width) / width, (screen.height - decorationSize.height) / height)
+        let frameWidth = min(screen.width, ceil(width * scale) + decorationSize.width)
+        let frameHeight = min(screen.height, ceil(height * scale) + decorationSize.height)
+        return CGRect(x: max(screen.minX, min(proposed.minX, screen.maxX - frameWidth)),
+                      y: max(screen.minY, min(proposed.maxY, screen.maxY) - frameHeight),
+                      width: frameWidth,
+                      height: frameHeight)
+    }
+
     fileprivate func updateHostFrame(forGuestResolution size: CGSize) {
         guard let window = window else { return }
         guard let vmDisplay = vmDisplay else { return }
@@ -357,9 +375,20 @@ extension VMDisplayQemuMetalWindowController {
         var windowRect = window.frameRect(forContentRect: contentRect)
         windowRect.origin.y = window.frame.origin.y + window.frame.height - windowRect.height
         if isDisplaySizeDynamic {
-            window.contentMinSize = minDynamicSize
+            let frame = Self.dynamicWindowFrame(windowRect, visibleFrame: window.screen?.visibleFrame,
+                                                decorationSize: window.frameRect(forContentRect: .zero).size)
+            let needsScaling = frame.size != windowRect.size
+            let limit = needsScaling ? window.contentRect(forFrameRect: frame).size : minDynamicSize
+            window.contentMinSize = NSSize(width: min(minDynamicSize.width, limit.width),
+                                           height: min(minDynamicSize.height, limit.height))
             window.contentResizeIncrements = NSSize(width: 1, height: 1)
-            window.setFrame(windowRect, display: false, animate: false)
+            window.setFrame(frame, display: false, animate: false)
+            if needsScaling {
+                // Scale the guest image without sending the smaller window size back through SPICE.
+                debounceResize?.cancel()
+                debounceResize = nil
+                _ = updateHostScaling(for: window, frameSize: window.frame.size)
+            }
         } else {
             window.contentMinSize = contentMinSize(in: window, for: size)
             window.contentAspectRatio = size

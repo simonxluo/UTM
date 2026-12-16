@@ -37,9 +37,7 @@ class VMDisplayQemuMetalWindowController: VMDisplayQemuWindowController {
     private var isFullScreen: Bool = false
     private static let minDynamicSize = CGSize(width: 800, height: 600)
     private let resizeDebounceSecs: Double = 1
-    private let resizeTimeoutSecs: Double = 5
     private var debounceResize: DispatchWorkItem?
-    private var cancelResize: DispatchWorkItem?
     
     private var localEventMonitor: Any? = nil
     private var globalEventMonitor: Any? = nil
@@ -291,9 +289,6 @@ extension VMDisplayQemuMetalWindowController {
 // MARK: - Screen management
 extension VMDisplayQemuMetalWindowController {
     fileprivate func displaySizeDidChange(size: CGSize, shouldSaveResolution: Bool = true) {
-        // cancel any pending resize
-        cancelResize?.cancel()
-        cancelResize = nil
         guard size != .zero else {
             logger.debug("Ignoring zero size display")
             return
@@ -400,14 +395,20 @@ extension VMDisplayQemuMetalWindowController {
         }
     }
     
+    static func fittedScale(for guestSize: CGSize, contentSize: CGSize, backingScale: CGFloat) -> CGFloat? {
+        guard guestSize.width > 0, guestSize.height > 0, contentSize.width > 0, contentSize.height > 0, backingScale > 0 else {
+            return nil
+        }
+        return min(contentSize.width / guestSize.width, contentSize.height / guestSize.height) * backingScale
+    }
+
     fileprivate func updateHostScaling(for window: NSWindow, frameSize: NSSize) -> NSSize {
-        guard displaySize != .zero else { return frameSize }
-        guard let vmDisplay = self.vmDisplay else { return frameSize }
-        let currentScreenScale = window.screen?.backingScaleFactor ?? 1.0
+        guard vmDisplay != nil else { return frameSize }
+        let currentScreenScale = window.backingScaleFactor
         let targetContentSize = window.contentRect(forFrameRect: CGRect(origin: .zero, size: frameSize)).size
-        let targetScaleX = targetContentSize.width * currentScreenScale / displaySize.width
-        let targetScaleY = targetContentSize.height * currentScreenScale / displaySize.height
-        let targetScale = min(targetScaleX, targetScaleY)
+        guard let targetScale = Self.fittedScale(for: displaySize, contentSize: targetContentSize, backingScale: currentScreenScale) else {
+            return frameSize
+        }
         let scaledSize = CGSize(width: displaySize.width * targetScale / currentScreenScale, height: displaySize.height * targetScale / currentScreenScale)
         let targetFrameSize = window.frameRect(forContentRect: CGRect(origin: .zero, size: scaledSize)).size
         renderer.viewportScale = targetScale
@@ -422,16 +423,15 @@ extension VMDisplayQemuMetalWindowController {
         return target
     }
 
-    private func updateGuestResolution(for window: NSWindow) -> Bool {
-        guard let vmDisplay = vmDisplay else { return false }
+    private func updateGuestResolution(for window: NSWindow) {
+        guard isDisplaySizeDynamic, let vmDisplay = vmDisplay else { return }
         let pixelsPerPoint = displayConfig!.isNativeResolution ? window.backingScaleFactor : 1
         let contentSize = window.contentRect(forFrameRect: window.frame).size
         guard let target = Self.requestedGuestSize(for: contentSize, pixelsPerPoint: pixelsPerPoint, current: vmDisplay.displaySize) else {
-            return false
+            return
         }
         logger.debug("Requesting resolution: (\(target.width), \(target.height))")
         vmDisplay.requestResolution(CGRect(origin: .zero, size: target))
-        return true
     }
 
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
@@ -451,13 +451,11 @@ extension VMDisplayQemuMetalWindowController {
             return
         }
         debounceResize?.cancel()
+        // A locked guest can ignore mode changes. Keep the current image fitted to
+        // the user's window until SPICE reports an actual change in display size.
+        _ = updateHostScaling(for: window, frameSize: window.frame.size)
         if window.inLiveResize {
-            // Preview the current image locally, even if the drag pauses. Only
-            // request a new guest mode once AppKit reports the end of the drag.
             debounceResize = nil
-            cancelResize?.cancel()
-            cancelResize = nil
-            _ = updateHostScaling(for: window, frameSize: window.frame.size)
             return
         }
         // Accessibility and other programmatic changes may have no live resize end.
@@ -478,14 +476,7 @@ extension VMDisplayQemuMetalWindowController {
     private func _handleResizeEnd(for window: NSWindow) {
         debounceResize?.cancel()
         debounceResize = nil
-        cancelResize?.cancel()
-        cancelResize = nil
-        guard updateGuestResolution(for: window) else { return }
-        cancelResize = DispatchWorkItem { [weak self, weak window] in
-            guard let self = self, let window = window, !window.inLiveResize, let vmDisplay = self.vmDisplay else { return }
-            self.displaySizeDidChange(size: vmDisplay.displaySize)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + resizeTimeoutSecs, execute: cancelResize!)
+        updateGuestResolution(for: window)
     }
     
     func windowDidEnterFullScreen(_ notification: Notification) {
@@ -551,7 +542,7 @@ extension VMDisplayQemuMetalWindowController {
         } else if let vmDisplay = vmDisplay, resolution.size != .zero {
             vmDisplay.requestResolution(CGRect(origin: .zero, size: resolution.size))
         } else {
-            _ = self.updateGuestResolution(for: window)
+            self.updateGuestResolution(for: window)
         }
     }
 }

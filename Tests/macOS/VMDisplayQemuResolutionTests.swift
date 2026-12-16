@@ -103,6 +103,37 @@ final class VMDisplayQemuResolutionTests: XCTestCase {
         XCTAssertNil(point)
     }
 
+    func testFillFitsLockedGuestUntilModeChange() throws {
+        let content = CGSize(width: 1512, height: 844)
+        let locked = CGSize(width: 1440, height: 900)
+        let scale = try XCTUnwrap(VMDisplayQemuMetalWindowController.fittedScale(for: locked, contentSize: content, backingScale: 2))
+        XCTAssertEqual(scale * locked.height, 1688, accuracy: 0.001)
+        XCTAssertLessThan(scale * locked.width, 3024)
+        let target = try XCTUnwrap(VMDisplayQemuMetalWindowController.requestedGuestSize(for: content, pixelsPerPoint: 2, current: locked))
+        XCTAssertEqual(target, CGSize(width: 3024, height: 1688))
+        XCTAssertEqual(VMDisplayQemuMetalWindowController.fittedScale(for: target, contentSize: content, backingScale: 2), 1)
+    }
+
+    func testPendingResizeFitsWideGuestAndKeepsPointerAligned() throws {
+        let content = CGSize(width: 960, height: 650)
+        let guest = CGSize(width: 2560, height: 1080)
+        let scale = try XCTUnwrap(VMDisplayQemuMetalWindowController.fittedScale(for: guest, contentSize: content, backingScale: 2))
+        XCTAssertEqual(scale, 0.75)
+        let point = VMDisplayQemuMetalWindowController.guestPosition(for: CGPoint(x: 480, y: 325), viewSize: content,
+                                                                     drawableSize: CGSize(width: 1920, height: 1300),
+                                                                     displaySize: guest, viewportScale: scale, viewportOrigin: .zero)
+        XCTAssertEqual(point, CGPoint(x: 1280, y: 540))
+    }
+
+    func testEmptyResizeDoesNotSetAnInvalidScale() {
+        let valid = CGSize(width: 1024, height: 768)
+        for invalid in [CGSize.zero, CGSize(width: 0, height: 600), CGSize(width: 800, height: -1)] {
+            XCTAssertNil(VMDisplayQemuMetalWindowController.fittedScale(for: invalid, contentSize: valid, backingScale: 1))
+            XCTAssertNil(VMDisplayQemuMetalWindowController.fittedScale(for: valid, contentSize: invalid, backingScale: 1))
+        }
+        XCTAssertNil(VMDisplayQemuMetalWindowController.fittedScale(for: valid, contentSize: valid, backingScale: 0))
+    }
+
     func testWindowAlreadyMatchesGuest() {
         let size = CGSize(width: 1512, height: 844)
         XCTAssertNil(VMDisplayQemuMetalWindowController.requestedGuestSize(for: size, pixelsPerPoint: 1, current: size))

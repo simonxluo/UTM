@@ -1299,6 +1299,12 @@ VMQemuDisplayMetalWindowController */
 /* No comment provided by engineer. */
 "Resize display to window size automatically" = "自动将显示调整为窗口大小";
 
+/* Automatic resolution when using a fixed guest mode. */
+"Set the guest resolution automatically" = "自动设置虚拟机分辨率";
+
+/* Fixed guest resolution on macOS. */
+"Use 1920 × 1200 and scale to fit the window" = "使用 1920 × 1200 并按窗口大小缩放";
+
 /* No comment provided by engineer. */
 "Resizing is experimental and could result in data loss. You are strongly encouraged to back-up this VM before proceeding. Would you like to resize to %@ GiB?" = "调整驱动器大小是实验性功能，可能会导致数据丢失。在继续操作之前，强烈建议你备份此虚拟机。你要将大小调整为 %@ GiB 吗？";
 
@@ -3026,3 +3032,9 @@ VMWizardOSMacView */
 
 /* Metal texture transfers */
 "Use a GPU buffer to speed up large texture transfers. Small transfers can be slower." = "通过 GPU 缓冲区加速大块纹理传输。小块传输可能变慢。";
+
+/* Client cursor */
+"Use the Mac pointer for the guest cursor" = "用 Mac 原生指针显示虚拟机光标";
+
+/* Client cursor */
+"Display cursor movement without waiting for the next guest frame. Captured input still uses the guest cursor." = "光标移动无需等待虚拟机刷新画面。捕获鼠标后仍使用虚拟机光标。";

@@ -25,6 +25,13 @@ class VMMetalView: MTKView {
     private(set) var isFirstResponder = false
     private(set) var isMouseInWindow = false
     private var hidesHostCursor = false
+    #if UTM_SPICE_HOST_CURSOR
+    private weak var guestCursor: CSCursor?
+    private var cursorObservation: NSKeyValueObservation?
+    private var pointsPerPixel: CGFloat = 1
+    private var nativeShape: NSCursor?
+    private var presentedCursor: NSCursor?
+    #endif
     private var controlTaps = ControlTaps()
     private var cursorRing: CALayer?
     private var endCursorReveal: DispatchWorkItem?
@@ -368,22 +375,27 @@ class VMMetalView: MTKView {
 }
 
 extension VMMetalView {
+    // AppKit and Quartz share the primary display's origin in X. Quartz counts
+    // Y down from its top edge, even if the window is on a different display.
+    static func capturePosition(for screenPoint: CGPoint, primaryScreen: CGRect?) -> CGPoint? {
+        guard let primaryScreen = primaryScreen, !primaryScreen.isEmpty else { return nil }
+        return CGPoint(x: screenPoint.x, y: primaryScreen.maxY - screenPoint.y)
+    }
+
     private var screenCenter: CGPoint? {
-        guard let window = self.window else { return nil }
-        guard let screen = window.screen else { return nil }
-        let centerView = CGPoint(x: frame.size.width / 2, y: frame.size.height / 2)
+        guard let window = window, window.screen != nil, !bounds.isEmpty else { return nil }
+        let centerView = CGPoint(x: bounds.midX, y: bounds.midY)
         let centerWindow = convert(centerView, to: nil)
-        var centerScreen = window.convertPoint(toScreen: centerWindow)
-        let screenHeight = screen.frame.height
-        centerScreen.y = screenHeight - centerScreen.y
-        logger.debug("screen \(centerScreen.x), \(centerScreen.y)")
-        return centerScreen
+        return Self.capturePosition(for: window.convertPoint(toScreen: centerWindow), primaryScreen: NSScreen.screens.first?.frame)
     }
     
     func captureMouse() {
+        clearGuestCursor()
         logger.trace("capture cursor")
         CGAssociateMouseAndMouseCursorPosition(0)
-        CGWarpMouseCursorPosition(screenCenter ?? .zero)
+        if let center = screenCenter {
+            CGWarpMouseCursorPosition(center)
+        }
         isMouseCaptured = true
         cancelCursorReveal()
         setHostCursorHidden(true)
@@ -469,7 +481,86 @@ extension VMMetalView {
         focused && (captured || (inside && !locating))
     }
 
+    #if UTM_SPICE_HOST_CURSOR
+    /// Only the shape comes from SPICE. AppKit tracks the pointer independently of the guest framebuffer.
+    func trackGuestCursor(_ cursor: CSCursor?, scale: CGFloat) {
+        if cursor !== guestCursor || (cursor == nil && cursorObservation != nil) {
+            clearGuestCursor()
+            guard let cursor = cursor else { return }
+            guestCursor = cursor
+            cursorObservation = cursor.observe(\.hostCursor, options: [.new]) { [weak self] source, _ in
+                DispatchQueue.main.async { [weak self, weak source] in
+                    guard let self = self, let source = source, self.guestCursor === source else { return }
+                    self.refreshCursorShape()
+                }
+            }
+            cursor.hostCursorEnabled = true
+        } else if scale == pointsPerPixel || cursor == nil {
+            return
+        }
+        pointsPerPixel = scale
+        refreshCursorShape()
+    }
+
+    private func refreshCursorShape() {
+        nativeShape = guestCursor?.hostCursor.flatMap { Self.scaledCursor($0, scale: pointsPerPixel) }
+        updateHostCursor()
+    }
+
+    static func scaledCursor(_ source: NSCursor, scale: CGFloat) -> NSCursor? {
+        let original = source.image.size
+        let size = NSSize(width: original.width * scale, height: original.height * scale)
+        guard scale.isFinite, size.width >= 1, size.height >= 1, size.width <= 256, size.height <= 256 else {
+            return nil
+        }
+        if scale == 1 { return source }
+        guard let image = source.image.copy() as? NSImage else { return nil }
+        image.size = size
+        let point = NSPoint(x: source.hotSpot.x * scale, y: source.hotSpot.y * scale)
+        return NSCursor(image: image, hotSpot: point)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if let cursor = presentedCursor {
+            addCursorRect(visibleRect, cursor: cursor)
+        }
+    }
+
+    private func presentGuestCursor(_ cursor: NSCursor?) {
+        guard presentedCursor !== cursor else { return }
+        presentedCursor = cursor
+        guestCursor?.isInhibited = cursor != nil
+        window?.invalidateCursorRects(for: self)
+        if let cursor = cursor {
+            cursor.set()
+        } else if window?.isKeyWindow == true && isMouseInWindow {
+            NSCursor.arrow.set()
+        }
+    }
+    #endif
+
+    func clearGuestCursor() {
+        #if UTM_SPICE_HOST_CURSOR
+        cursorObservation?.invalidate()
+        cursorObservation = nil
+        presentGuestCursor(nil)
+        guestCursor?.hostCursorEnabled = false
+        guestCursor = nil
+        nativeShape = nil
+        #endif
+    }
+
     private func updateHostCursor() {
+        #if UTM_SPICE_HOST_CURSOR
+        if let shape = nativeShape, guestCursor != nil, hasCursorFocus, isMouseInWindow,
+           !isMouseCaptured, endCursorReveal == nil {
+            setHostCursorHidden(false)
+            presentGuestCursor(shape)
+            return
+        }
+        presentGuestCursor(nil)
+        #endif
         setHostCursorHidden(Self.shouldHideHostCursor(focused: hasCursorFocus, inside: isMouseInWindow,
                                                       captured: isMouseCaptured, locating: endCursorReveal != nil))
     }
@@ -520,6 +611,7 @@ extension VMMetalView {
 
     private func revealHostCursor(temporarily: Bool = false) {
         cancelCursorReveal()
+        clearGuestCursor()
         setHostCursorHidden(false)
         guard temporarily, let window = window else { return }
         showCursorRing(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))

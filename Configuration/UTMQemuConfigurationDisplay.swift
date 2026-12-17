@@ -26,6 +26,17 @@ struct UTMQemuConfigurationDisplay: Codable, Identifiable {
     
     /// If true, attempt to use SPICE guest agent to change the display resolution automatically.
     var isDynamicResolution: Bool = true
+
+    /// Request 1920 × 1200 once on macOS and scale the guest image as the window changes.
+    var isFixedResolution: Bool = false
+
+    /// Present the client-mode pointer independently of the guest frame rate on macOS.
+    var usesHostCursor = false
+
+    /// SPICE reports one capability for the VM, but each display chooses how to use it.
+    func allowsWindowScaling(agentSupported: Bool) -> Bool {
+        isDynamicResolution && (agentSupported || isFixedResolution)
+    }
     
     /// Filter to use when upscaling.
     ///
@@ -47,6 +58,8 @@ struct UTMQemuConfigurationDisplay: Codable, Identifiable {
         case hardware = "Hardware"
         case vgaRamMib = "VgaRamMib"
         case isDynamicResolution = "DynamicResolution"
+        case isFixedResolution = "FixedResolution"
+        case usesHostCursor = "HostCursor"
         case upscalingFilter = "UpscalingFilter"
         case downscalingFilter = "DownscalingFilter"
         case isNativeResolution = "NativeResolution"
@@ -60,6 +73,8 @@ struct UTMQemuConfigurationDisplay: Codable, Identifiable {
         hardware = try values.decode(AnyQEMUConstant.self, forKey: .hardware)
         vgaRamMib = try values.decodeIfPresent(Int.self, forKey: .vgaRamMib)
         isDynamicResolution = try values.decode(Bool.self, forKey: .isDynamicResolution)
+        isFixedResolution = try values.decodeIfPresent(Bool.self, forKey: .isFixedResolution) ?? false
+        usesHostCursor = try values.decodeIfPresent(Bool.self, forKey: .usesHostCursor) ?? false
         upscalingFilter = try values.decode(QEMUScaler.self, forKey: .upscalingFilter)
         downscalingFilter = try values.decode(QEMUScaler.self, forKey: .downscalingFilter)
         isNativeResolution = try values.decode(Bool.self, forKey: .isNativeResolution)
@@ -70,6 +85,12 @@ struct UTMQemuConfigurationDisplay: Codable, Identifiable {
         try container.encode(hardware.asAnyQEMUConstant(), forKey: .hardware)
         try container.encodeIfPresent(vgaRamMib, forKey: .vgaRamMib)
         try container.encode(isDynamicResolution, forKey: .isDynamicResolution)
+        if isFixedResolution {
+            try container.encode(true, forKey: .isFixedResolution)
+        }
+        if usesHostCursor {
+            try container.encode(true, forKey: .usesHostCursor)
+        }
         try container.encode(upscalingFilter, forKey: .upscalingFilter)
         try container.encode(downscalingFilter, forKey: .downscalingFilter)
         try container.encode(isNativeResolution, forKey: .isNativeResolution)

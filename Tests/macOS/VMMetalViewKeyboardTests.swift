@@ -79,6 +79,55 @@ final class VMMetalViewKeyboardTests: XCTestCase {
         XCTAssertTrue(VMMetalView.shouldHideHostCursor(focused: true, inside: true, captured: true, locating: true))
     }
 
+    func testCaptureUsesPrimaryScreenOriginAcrossDifferentHeightDisplays() {
+        let primary = CGRect(x: 0, y: 0, width: 1512, height: 945)
+        let left = CGRect(x: -1920, y: -135, width: 1920, height: 1080)
+        let above = CGRect(x: 0, y: 945, width: 2560, height: 1440)
+        XCTAssertEqual(VMMetalView.capturePosition(for: CGPoint(x: 756, y: 472.5), primaryScreen: primary),
+                       CGPoint(x: 756, y: 472.5))
+        XCTAssertEqual(VMMetalView.capturePosition(for: CGPoint(x: left.midX, y: left.midY), primaryScreen: primary),
+                       CGPoint(x: -960, y: 540))
+        XCTAssertEqual(VMMetalView.capturePosition(for: CGPoint(x: above.midX, y: above.midY), primaryScreen: primary),
+                       CGPoint(x: 1280, y: -720))
+    }
+
+    func testCaptureSkipsWarpWithoutPrimaryScreen() {
+        XCTAssertNil(VMMetalView.capturePosition(for: .zero, primaryScreen: nil))
+        XCTAssertNil(VMMetalView.capturePosition(for: .zero, primaryScreen: .zero))
+    }
+
+    func testCapturedMotionAccumulatesFractionsAndSkipsEmptyPackets() {
+        var motion = VMDisplayQemuMetalWindowController.RelativeMouseMotion()
+        let packets = (0..<32).compactMap { _ in
+            motion.next(for: CGPoint(x: 0.25, y: -0.25), buttonMask: [])
+        }
+        XCTAssertEqual(packets, Array(repeating: CGPoint(x: 1, y: 1), count: 8))
+        XCTAssertNil(motion.next(for: .zero, buttonMask: []))
+        XCTAssertEqual(motion.next(for: .zero, buttonMask: [.left, .right]), .zero)
+    }
+
+    func testCapturedMotionPreservesIntegerDeltasAfterHalfPoint() {
+        var motion = VMDisplayQemuMetalWindowController.RelativeMouseMotion()
+        _ = motion.next(for: CGPoint(x: 0.5, y: 0.5), buttonMask: [])
+        for x in [1, 1, -1, -1, 5, -5] {
+            XCTAssertEqual(motion.next(for: CGPoint(x: x, y: x), buttonMask: .left), CGPoint(x: x, y: -x))
+        }
+    }
+
+    func testCapturedMotionReversalsKeepEachAxisWithinHalfAUnit() {
+        var motion = VMDisplayQemuMetalWindowController.RelativeMouseMotion()
+        var error = CGPoint.zero
+        for i in 0..<256 {
+            let point = CGPoint(x: i < 128 ? 0.125 : -0.125, y: i % 2 == 0 ? 0.75 : -0.75)
+            let sent = motion.next(for: point, buttonMask: []) ?? .zero
+            error.x += point.x - sent.x
+            error.y += -point.y - sent.y
+            XCTAssertLessThanOrEqual(abs(error.x), 0.5)
+            XCTAssertLessThanOrEqual(abs(error.y), 0.5)
+        }
+        XCTAssertEqual(error, .zero)
+    }
+
     func testLocatorTracksThePointerAndIsRemovedOnFocusLoss() throws {
         let view = VMMetalView(frame: CGRect(x: 0, y: 0, width: 320, height: 240), device: nil)
         view.wantsLayer = true

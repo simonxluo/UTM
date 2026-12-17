@@ -24,16 +24,25 @@ class VMDisplayQemuMetalWindowController: VMDisplayQemuWindowController {
 
     private var vmDisplay: CSDisplay? {
         didSet {
+            if oldValue !== vmDisplay { metalView?.clearGuestCursor() }
             if let renderer = renderer {
                 oldValue?.removeRenderer(renderer)
                 vmDisplay?.addRenderer(renderer)
             }
         }
     }
-    private var vmInput: CSInput?
+    private var relativeMotion = RelativeMouseMotion()
+    private var vmInput: CSInput? {
+        didSet {
+            relativeMotion = RelativeMouseMotion()
+            if oldValue !== vmInput { metalView?.clearGuestCursor() }
+        }
+    }
     
     private var displaySize: CGSize = .zero
-    private var isDisplaySizeDynamic: Bool = false
+    private var isDynamicResolutionSupported = false
+    private var fixedResolution = FixedResolutionRequest()
+    private var didRestoreFixedWindow = false
     private var isFullScreen: Bool = false
     private static let minDynamicSize = CGSize(width: 800, height: 600)
     private let resizeDebounceSecs: Double = 1
@@ -43,9 +52,20 @@ class VMDisplayQemuMetalWindowController: VMDisplayQemuWindowController {
     private var globalEventMonitor: Any? = nil
     private var ctrlKeyDown: Bool = false
     private var screenChangedToken: Any?
+    private var screenParametersToken: Any?
 
     private var displayConfig: UTMQemuConfigurationDisplay? {
         vmQemuConfig?.displays[id]
+    }
+
+    private var usesFixedResolution: Bool {
+        guard let config = displayConfig else { return false }
+        return config.isDynamicResolution && config.isFixedResolution
+    }
+
+    private var isDisplaySizeDynamic: Bool {
+        // Both modes allow the host window to resize independently of the guest.
+        displayConfig?.allowsWindowScaling(agentSupported: isDynamicResolutionSupported) == true
     }
     
     override var defaultTitle: String {
@@ -75,7 +95,7 @@ class VMDisplayQemuMetalWindowController: VMDisplayQemuWindowController {
         self.init(vm: vm, id: id)
         self.vmDisplay = display
         self.vmInput = primary.vmInput
-        self.isDisplaySizeDynamic = primary.isDisplaySizeDynamic
+        self.isDynamicResolutionSupported = primary.isDynamicResolutionSupported
     }
     
     override func windowDidLoad() {
@@ -95,9 +115,7 @@ class VMDisplayQemuMetalWindowController: VMDisplayQemuWindowController {
             logger.critical("Failed to create renderer.")
             return
         }
-        if let fps = preferredFramesPerSecond {
-            metalView.preferredFramesPerSecond = fps
-        }
+        updateDisplayRefreshRate()
         renderer.changeUpscaler(displayConfig?.upscalingFilter.metalSamplerMinMagFilter ?? .linear, downscaler: displayConfig?.downscalingFilter.metalSamplerMinMagFilter ?? .linear)
         vmDisplay?.addRenderer(renderer) // can be nil if primary
         metalView.delegate = renderer
@@ -112,8 +130,13 @@ class VMDisplayQemuMetalWindowController: VMDisplayQemuWindowController {
                 window.contentMinSize = contentMinSize(in: window, for: displaySize)
             }
         }
+        screenParametersToken = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.updateDisplayRefreshRate()
+        }
 
-        if isSecondary && isDisplaySizeDynamic, let window = window {
+        if usesFixedResolution {
+            prepareFixedDisplay()
+        } else if isSecondary && isDisplaySizeDynamic, let window = window {
             restoreDynamicResolution(for: window)
         }
 
@@ -128,6 +151,10 @@ class VMDisplayQemuMetalWindowController: VMDisplayQemuWindowController {
             NotificationCenter.default.removeObserver(screenChangedToken)
         }
         screenChangedToken = nil
+        if let screenParametersToken = screenParametersToken {
+            NotificationCenter.default.removeObserver(screenParametersToken)
+        }
+        screenParametersToken = nil
         super.windowWillClose(notification)
     }
     
@@ -164,6 +191,7 @@ class VMDisplayQemuMetalWindowController: VMDisplayQemuWindowController {
     }
     
     override func enterSuspended(isBusy busy: Bool) {
+        metalView.clearGuestCursor()
         cancelPendingResize()
         if !busy {
             metalView.isHidden = true
@@ -174,31 +202,33 @@ class VMDisplayQemuMetalWindowController: VMDisplayQemuWindowController {
             vmDisplay = nil
             vmInput = nil
             displaySize = .zero
+            fixedResolution = FixedResolutionRequest()
+            didRestoreFixedWindow = false
+            isDynamicResolutionSupported = false
         }
         stopAllCapture()
         super.enterSuspended(isBusy: busy)
     }
 
     override func virtualMachineDisplayRefreshRate(_ vm: any UTMVirtualMachine) -> Int? {
-        // the window may have moved screens since it was loaded
-        guard let fps = preferredFramesPerSecond else {
-            return nil
+        updateDisplayRefreshRate()
+    }
+
+    /// QEMU reads the rate at startup. Subsequent screen changes affect only the host view.
+    @discardableResult private func updateDisplayRefreshRate() -> Int? {
+        let maximum = (window?.screen ?? NSScreen.main)?.maximumFramesPerSecond ?? 0
+        let fps = Self.preferredFrameRate(screenMaximum: maximum, limit: rendererFpsLimit)
+        if let fps = fps, metalView?.preferredFramesPerSecond != fps {
+            metalView?.preferredFramesPerSecond = fps
         }
-        metalView.preferredFramesPerSecond = fps
         return fps
     }
 
-    /// Frame rate the display is rendered at on the current screen, respecting the user's limit
-    private var preferredFramesPerSecond: Int? {
-        // a minimized window has no screen
-        let maxFps = (window?.screen ?? NSScreen.main)?.maximumFramesPerSecond ?? 0
-        if rendererFpsLimit > 0 {
-            return maxFps > 0 ? min(rendererFpsLimit, maxFps) : rendererFpsLimit
-        } else if maxFps > 0 {
-            return maxFps
-        } else {
-            return nil
+    static func preferredFrameRate(screenMaximum: Int, limit: Int) -> Int? {
+        if limit > 0 {
+            return screenMaximum > 0 ? min(limit, screenMaximum) : limit
         }
+        return screenMaximum > 0 ? screenMaximum : nil
     }
 
     private func stopAllCapture() {
@@ -241,7 +271,9 @@ extension VMDisplayQemuMetalWindowController {
         if !isSecondary && vmDisplay == nil && display.isPrimaryDisplay {
             vmDisplay = display
             displaySizeDidChange(size: display.displaySize)
-            if isFullScreen, let window = window {
+            if usesFixedResolution {
+                prepareFixedDisplay()
+            } else if isFullScreen, let window = window {
                 scheduleDynamicResize(for: window)
             }
         } else {
@@ -268,6 +300,9 @@ extension VMDisplayQemuMetalWindowController {
         if vmDisplay == display {
             if display.displaySize != self.displaySize {
                 displaySizeDidChange(size: display.displaySize)
+                if usesFixedResolution {
+                    prepareFixedDisplay()
+                }
             }
         } else {
             super.spiceDidUpdateDisplay(display)
@@ -281,11 +316,15 @@ extension VMDisplayQemuMetalWindowController {
             }
             return
         }
-        guard displayConfig!.isDynamicResolution else {
+        let changed = isDynamicResolutionSupported != supported
+        isDynamicResolutionSupported = supported
+        guard displayConfig?.isDynamicResolution == true else {
             super.spiceDynamicResolutionSupportDidChange(supported)
             return
         }
-        if isDisplaySizeDynamic != supported {
+        if usesFixedResolution {
+            prepareFixedDisplay()
+        } else if changed {
             cancelPendingResize()
             displaySizeDidChange(size: displaySize, shouldSaveResolution: false)
             DispatchQueue.main.async {
@@ -294,7 +333,6 @@ extension VMDisplayQemuMetalWindowController {
                 }
             }
         }
-        isDisplaySizeDynamic = supported
         super.spiceDynamicResolutionSupportDidChange(supported)
     }
 }
@@ -318,12 +356,12 @@ extension VMDisplayQemuMetalWindowController {
             self.displaySize = size
             // the flag is only set once the transition to full screen is over, until then the window must not be resized
             let fullScreen = fromFullScreen || self.isFullScreen || window.styleMask.contains(.fullScreen)
-            if fullScreen || (self.isDisplaySizeDynamic && window.inLiveResize) {
+            if fullScreen || self.usesFixedResolution || (self.isDisplaySizeDynamic && window.inLiveResize) {
                 _ = self.updateHostScaling(for: window, frameSize: window.frame.size)
             } else {
                 self.updateHostFrame(forGuestResolution: size)
             }
-            if saveWindowSize && !fullScreen {
+            if saveWindowSize && !fullScreen && !self.usesFixedResolution {
                 self.saveDynamicResolution()
             }
         }
@@ -331,7 +369,8 @@ extension VMDisplayQemuMetalWindowController {
     
     func windowDidChangeScreen(_ notification: Notification) {
         logger.debug("screen changed")
-        if isDisplaySizeDynamic, isFullScreen, let window = window {
+        updateDisplayRefreshRate()
+        if isDisplaySizeDynamic, isFullScreen || usesFixedResolution, let window = window {
             scheduleDynamicResize(for: window)
         } else if let vmDisplay = self.vmDisplay {
             displaySizeDidChange(size: vmDisplay.displaySize)
@@ -377,8 +416,7 @@ extension VMDisplayQemuMetalWindowController {
     }
 
     fileprivate func updateHostFrame(forGuestResolution size: CGSize) {
-        guard let window = window else { return }
-        guard let vmDisplay = vmDisplay else { return }
+        guard let window = window, vmDisplay != nil else { return }
         let currentScreenScale = window.screen?.backingScaleFactor ?? 1.0
         let nativeScale = displayConfig!.isNativeResolution ? 1.0 : currentScreenScale
         // change optional scale if needed
@@ -435,6 +473,33 @@ extension VMDisplayQemuMetalWindowController {
         return targetFrameSize
     }
     
+    struct FixedResolutionRequest {
+        private var attempted = false
+
+        mutating func target(agentReady: Bool, current: CGSize) -> CGSize? {
+            guard agentReady, !attempted, current.width > 0, current.height > 0 else { return nil }
+            // Consume the request even if the current mode matches or the guest rejects it.
+            // Later guest applications are free to select their own resolution.
+            attempted = true
+            let target = CGSize(width: 1920, height: 1200)
+            return current == target ? nil : target
+        }
+    }
+
+    private func prepareFixedDisplay() {
+        guard let vmDisplay = vmDisplay, let window = window else { return }
+        if !didRestoreFixedWindow {
+            didRestoreFixedWindow = true
+            let pixelsPerPoint = displayConfig!.isNativeResolution ? window.backingScaleFactor : 1
+            window.contentMinSize = Self.minimumContentSize(for: displaySize, dynamic: true, pixelsPerPoint: pixelsPerPoint, limit: nil)
+            window.contentResizeIncrements = NSSize(width: 1, height: 1)
+            restoreDynamicResolution(for: window)
+        }
+        if let target = fixedResolution.target(agentReady: isDynamicResolutionSupported, current: vmDisplay.displaySize) {
+            vmDisplay.requestResolution(CGRect(origin: .zero, size: target))
+        }
+    }
+
     static func requestedGuestSize(for contentSize: CGSize, pixelsPerPoint: CGFloat, current: CGSize) -> CGSize? {
         let target = CGSize(width: (contentSize.width * pixelsPerPoint).rounded(),
                             height: (contentSize.height * pixelsPerPoint).rounded())
@@ -447,8 +512,8 @@ extension VMDisplayQemuMetalWindowController {
         let target: CGSize
     }
 
-    static func guestResize(for contentSize: CGSize, pixelsPerPoint: CGFloat, current: CGSize) -> GuestResize? {
-        guard let target = requestedGuestSize(for: contentSize, pixelsPerPoint: pixelsPerPoint, current: current) else { return nil }
+    static func guestResize(for contentSize: CGSize, pixelsPerPoint: CGFloat, current: CGSize, fixed: Bool = false) -> GuestResize? {
+        guard !fixed, let target = requestedGuestSize(for: contentSize, pixelsPerPoint: pixelsPerPoint, current: current) else { return nil }
         return GuestResize(current: current, target: target)
     }
 
@@ -456,7 +521,8 @@ extension VMDisplayQemuMetalWindowController {
         guard isDisplaySizeDynamic, let vmDisplay = vmDisplay, !window.inLiveResize,
               isFullScreen == window.styleMask.contains(.fullScreen) else { return nil }
         let pixelsPerPoint = displayConfig!.isNativeResolution ? window.backingScaleFactor : 1
-        return Self.guestResize(for: metalView.bounds.size, pixelsPerPoint: pixelsPerPoint, current: vmDisplay.displaySize)
+        return Self.guestResize(for: metalView.bounds.size, pixelsPerPoint: pixelsPerPoint, current: vmDisplay.displaySize,
+                                fixed: usesFixedResolution)
     }
 
     private func updateGuestResolution(for window: NSWindow) {
@@ -524,7 +590,11 @@ extension VMDisplayQemuMetalWindowController {
     
     private func _handleResizeEnd(for window: NSWindow) {
         cancelPendingResize()
-        updateGuestResolution(for: window)
+        if usesFixedResolution && !isFullScreen && !window.styleMask.contains(.fullScreen) {
+            saveDynamicResolution()
+        } else {
+            updateGuestResolution(for: window)
+        }
     }
 
     static func resolutionAfterFullScreenChange(_ saved: UTMRegistryEntry.Resolution?, isFullScreen: Bool,
@@ -599,32 +669,43 @@ extension VMDisplayQemuMetalWindowController {
         var resolution = UTMRegistryEntry.Resolution()
         resolution.isFullscreen = isFullScreen
         resolution.size = displaySize
+        if usesFixedResolution, let window = window {
+            let pixelsPerPoint = displayConfig!.isNativeResolution ? window.backingScaleFactor : 1
+            resolution.size = Self.requestedGuestSize(for: metalView.bounds.size, pixelsPerPoint: pixelsPerPoint, current: .zero) ?? displaySize
+        }
         vm.registryEntry.resolutionSettings[id] = resolution
     }
 
     enum ResolutionRestore: Equatable {
         case enterFullScreen
         case fitWindow
+        case restoreWindow(CGSize)
         case useSavedSize(CGSize)
     }
 
-    static func resolutionToRestore(_ saved: UTMRegistryEntry.Resolution?, isFullScreen: Bool) -> ResolutionRestore? {
+    static func resolutionToRestore(_ saved: UTMRegistryEntry.Resolution?, isFullScreen: Bool, fixed: Bool = false) -> ResolutionRestore? {
         if isFullScreen {
             return .fitWindow
         }
-        guard let saved = saved else { return nil }
+        guard let saved = saved else { return fixed ? .fitWindow : nil }
         if saved.isFullscreen {
             return .enterFullScreen
         }
-        return saved.size == .zero ? .fitWindow : .useSavedSize(saved.size)
+        guard saved.size != .zero else { return .fitWindow }
+        return fixed ? .restoreWindow(saved.size) : .useSavedSize(saved.size)
     }
 
     func restoreDynamicResolution(for window: NSWindow) {
         guard isDisplaySizeDynamic, isFullScreen == window.styleMask.contains(.fullScreen) else { return }
-        switch Self.resolutionToRestore(vm.registryEntry.resolutionSettings[id], isFullScreen: isFullScreen) {
+        switch Self.resolutionToRestore(vm.registryEntry.resolutionSettings[id], isFullScreen: isFullScreen, fixed: usesFixedResolution) {
         case .enterFullScreen:
             window.toggleFullScreen(self)
         case .fitWindow:
+            scheduleDynamicResize(for: window)
+        case .restoreWindow(let size):
+            // The saved dimensions describe the host window, never a guest mode request.
+            updateHostFrame(forGuestResolution: size)
+            window.contentView?.layoutSubtreeIfNeeded()
             scheduleDynamicResize(for: window)
         case .useSavedSize(let size):
             if let vmDisplay = vmDisplay, vmDisplay.displaySize != size {
@@ -647,6 +728,7 @@ extension VMDisplayQemuMetalWindowController: VMMetalViewInputDelegate {
             return // don't capture if modal is shown
         }
         let action = { () -> Void in
+            self.relativeMotion = RelativeMouseMotion()
             self.qemuVM.requestInputTablet(false)
             self.metalView?.captureMouse()
             
@@ -683,6 +765,7 @@ extension VMDisplayQemuMetalWindowController: VMMetalViewInputDelegate {
     }
     
     func releaseMouse() {
+        relativeMotion = RelativeMouseMotion()
         syncCapsLock()
         qemuVM.requestInputTablet(true)
         metalView?.releaseMouse()
@@ -691,7 +774,7 @@ extension VMDisplayQemuMetalWindowController: VMMetalViewInputDelegate {
     }
     
     static func guestPosition(for point: CGPoint, viewSize: CGSize, drawableSize: CGSize, displaySize: CGSize,
-                              viewportScale: CGFloat, viewportOrigin: CGPoint) -> CGPoint? {
+                              viewportScale: CGFloat, viewportOrigin: CGPoint) -> (point: CGPoint, cursorScale: CGFloat)? {
         guard viewSize.width > 0, viewSize.height > 0, drawableSize.width > 0, drawableSize.height > 0,
               displaySize.width > 0, displaySize.height > 0, viewportScale > 0 else {
             return nil
@@ -702,34 +785,65 @@ extension VMDisplayQemuMetalWindowController: VMMetalViewInputDelegate {
         // CocoaSpice centers the scaled display, then offsets it in drawable pixels.
         let left = (drawableSize.width - displaySize.width * viewportScale) / 2 + viewportOrigin.x
         let top = (drawableSize.height - displaySize.height * viewportScale) / 2 + viewportOrigin.y
-        return CGPoint(x: min(max((x - left) / viewportScale, 0), displaySize.width - 1),
-                       y: min(max((y - top) / viewportScale, 0), displaySize.height - 1))
+        let guestX = (x - left) / viewportScale
+        let guestY = (y - top) / viewportScale
+        let position = CGPoint(x: min(max(guestX, 0), displaySize.width - 1),
+                               y: min(max(guestY, 0), displaySize.height - 1))
+        // In the black bars the guest pointer stays clamped to the edge.
+        // A zero scale selects the software cursor there without discarding its shape.
+        let inside = guestX >= 0 && guestX < displaySize.width && guestY >= 0 && guestY < displaySize.height
+        return (position, inside ? viewportScale * viewSize.width / drawableSize.width : 0)
     }
 
     func mouseMove(absolutePoint: CGPoint, buttonMask: CSInputButton) {
         guard window != nil, let metalView = metalView, let renderer = renderer, let display = vmDisplay else { return }
         guard let vmInput = vmInput, !vmInput.serverModeCursor else {
+            metalView.clearGuestCursor()
             logger.trace("requesting client mode cursor")
             qemuVM.requestInputTablet(true)
             return
         }
-        guard let point = Self.guestPosition(for: absolutePoint, viewSize: metalView.bounds.size,
-                                             drawableSize: metalView.drawableSize, displaySize: display.displaySize,
-                                             viewportScale: renderer.viewportScale, viewportOrigin: renderer.viewportOrigin) else {
+        guard let hit = Self.guestPosition(for: absolutePoint, viewSize: metalView.bounds.size,
+                                           drawableSize: metalView.drawableSize, displaySize: display.displaySize,
+                                           viewportScale: renderer.viewportScale, viewportOrigin: renderer.viewportOrigin) else {
             return
         }
+        let point = hit.point
         logger.trace("move cursor: cocoa (\(absolutePoint.x), \(absolutePoint.y)), native (\(point.x), \(point.y))")
         vmInput.sendMousePosition(buttonMask, absolutePoint: point, forMonitorID: display.monitorID)
-        display.cursor?.move(to: point) // required to show cursor on screen
+        let cursor: CSCursor? = display.cursor
+        #if UTM_SPICE_HOST_CURSOR
+        if displayConfig?.usesHostCursor == true {
+            metalView.trackGuestCursor(cursor, scale: hit.cursorScale)
+        }
+        #endif
+        cursor?.move(to: point)
     }
     
+    struct RelativeMouseMotion {
+        private var remainder: CGPoint = .zero
+
+        /// SPICE accepts integer deltas. Carry the fraction in SPICE coordinates
+        /// so slow movement survives without buffering events or scaling input.
+        mutating func next(for point: CGPoint, buttonMask: CSInputButton) -> CGPoint? {
+            let x = point.x + remainder.x
+            let y = -point.y + remainder.y
+            // Always break ties in the same direction so a half-unit remainder
+            // cannot turn successive integer deltas into alternating 0 and 2.
+            let delta = CGPoint(x: floor(x + 0.5), y: floor(y + 0.5))
+            remainder = CGPoint(x: x - delta.x, y: y - delta.y)
+            return delta == .zero && buttonMask.isEmpty ? nil : delta
+        }
+    }
+
     func mouseMove(relativePoint: CGPoint, buttonMask: CSInputButton) {
         guard let vmInput = vmInput, vmInput.serverModeCursor else {
+            relativeMotion = RelativeMouseMotion()
             logger.trace("requesting server mode cursor")
             qemuVM.requestInputTablet(false)
             return
         }
-        let translated = CGPoint(x: relativePoint.x, y: -relativePoint.y)
+        guard let translated = relativeMotion.next(for: relativePoint, buttonMask: buttonMask) else { return }
         vmInput.sendMouseMotion(buttonMask, relativePoint: translated, forMonitorID: vmDisplay?.monitorID ?? 0)
     }
     

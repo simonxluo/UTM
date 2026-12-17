@@ -40,13 +40,28 @@ struct VMConfigDisplayView: View {
                 DetailedSection("Auto Resolution", description: "Requires SPICE guest agent tools to be installed.") {
                     Toggle(isOn: $config.isDynamicResolution, label: {
                         #if os(macOS)
-                        Text("Resize display to window size automatically")
+                        if config.isFixedResolution {
+                            Text("Set the guest resolution automatically")
+                        } else {
+                            Text("Resize display to window size automatically")
+                        }
                         #else
                         Text("Resize display to screen size and orientation automatically")
                         #endif
                     })
+                    #if os(macOS)
+                    if config.isDynamicResolution {
+                        Toggle("Use 1920 × 1200 and scale to fit the window", isOn: $config.isFixedResolution)
+                            .accessibilityIdentifier(UTMAccessibilityID.Settings.fixedResolution)
+                    }
+                    #endif
                 }
                 
+                #if os(macOS) && UTM_SPICE_HOST_CURSOR
+                Toggle("Use the Mac pointer for the guest cursor", isOn: $config.usesHostCursor)
+                    .accessibilityIdentifier(UTMAccessibilityID.Settings.hostCursor)
+                    .help("Display cursor movement without waiting for the next guest frame. Captured input still uses the guest cursor.")
+                #endif
                 Section(header: Text("Scaling")) {
                     VMConfigConstantPicker("Upscaling", selection: $config.upscalingFilter)
                     VMConfigConstantPicker("Downscaling", selection: $config.downscalingFilter)

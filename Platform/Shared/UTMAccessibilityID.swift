@@ -83,6 +83,8 @@ enum UTMAccessibilityID {
         static let newDrive = "utm.settings.drives.new"
         static let importDrive = "utm.settings.drives.import"
         static let shareMode = "utm.settings.sharing.mode"
+        static let fixedResolution = "utm.settings.display.fixedResolution"
+        static let hostCursor = "utm.settings.display.hostCursor"
         static let directXDriver = "utm.settings.qemu.directXDriver"
         static let textureReadback = "utm.settings.qemu.textureReadback"
         /// The scroll view of the pane shown beside the sidebar.

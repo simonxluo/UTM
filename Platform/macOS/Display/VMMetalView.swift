@@ -318,13 +318,7 @@ class VMMetalView: MTKView {
             if !hidesHostCursor && endCursorReveal == nil {
                 updateHostCursor()
             }
-            let location = event.locationInWindow
-            let converted = convert(location, from: nil)
-            if cursorRing != nil {
-                showCursorRing(at: converted)
-            }
-            inputDelegate?.mouseMove(absolutePoint: converted,
-                                     buttonMask: NSEvent.pressedMouseButtons.inputButtons())
+            sendAbsolutePosition(for: event)
         }
     }
     
@@ -354,18 +348,21 @@ class VMMetalView: MTKView {
     /// otherwise see it pressed before the move, and released again by the next move without it.
     /// - Parameter event: Mouse event to take the location from
     private func sendAbsolutePosition(for event: NSEvent) {
-        controlTaps = ControlTaps()
         guard !isMouseCaptured else {
             return
         }
         var buttons = NSEvent.pressedMouseButtons.inputButtons()
         switch event.type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            controlTaps = ControlTaps()
             buttons.subtract((1 << event.buttonNumber).inputButtons())
         default:
             break
         }
         let converted = convert(event.locationInWindow, from: nil)
+        if cursorRing != nil {
+            showCursorRing(at: converted)
+        }
         inputDelegate?.mouseMove(absolutePoint: converted, buttonMask: buttons)
     }
 }

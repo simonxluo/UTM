@@ -93,6 +93,18 @@ final class VMMetalViewKeyboardTests: XCTestCase {
         XCTAssertEqual(layer.sublayers?.count ?? 0, count)
     }
 
+    func testLocatorFollowsClickWithoutPrecedingMove() throws {
+        let view = VMMetalView(frame: CGRect(x: 0, y: 0, width: 320, height: 240), device: nil)
+        view.wantsLayer = true
+        view.showCursorRing(at: CGPoint(x: 15, y: 25))
+        let ring = try XCTUnwrap(view.layer?.sublayers?.last)
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: CGPoint(x: 250, y: 115),
+                                                   modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                   windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        view.mouseDown(with: event)
+        XCTAssertEqual(ring.position, view.convertToLayer(view.convert(event.locationInWindow, from: nil)))
+    }
+
     func testTwoControlTapsLocateOnlyOnSecondRelease() {
         var taps = VMMetalView.ControlTaps()
         XCTAssertFalse(taps.update(from: [], to: .control, at: 1, interval: 0.5))

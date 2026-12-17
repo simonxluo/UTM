@@ -161,6 +161,22 @@ final class VMDisplayQemuResolutionTests: XCTestCase {
         XCTAssertEqual(VMDisplayQemuMetalWindowController.resolutionToRestore(saved, isFullScreen: false), .enterFullScreen)
     }
 
+    func testExitingFullScreenWhileSpiceIsDisconnectedSurvivesReconnect() throws {
+        var saved = UTMRegistryEntry.Resolution()
+        saved.size = CGSize(width: 1920, height: 1200)
+        saved.isFullscreen = true
+        let windowed = try XCTUnwrap(VMDisplayQemuMetalWindowController.resolutionAfterFullScreenChange(
+            saved, isFullScreen: false, dynamic: false))
+        XCTAssertEqual(VMDisplayQemuMetalWindowController.resolutionToRestore(windowed, isFullScreen: false), .useSavedSize(saved.size))
+        XCTAssertEqual(windowed.size, saved.size)
+    }
+
+    func testNoResolutionIsInventedBeforeFirstSpiceConnection() {
+        XCTAssertNil(VMDisplayQemuMetalWindowController.resolutionAfterFullScreenChange(nil, isFullScreen: true, dynamic: false))
+        let saved = VMDisplayQemuMetalWindowController.resolutionAfterFullScreenChange(nil, isFullScreen: true, dynamic: true)
+        XCTAssertEqual(VMDisplayQemuMetalWindowController.resolutionToRestore(saved, isFullScreen: false), .enterFullScreen)
+    }
+
     func testFullScreenUsesViewSizeWhileLockedImageStaysLetterboxed() throws {
         let view = CGSize(width: 1512, height: 949)
         let locked = CGSize(width: 1440, height: 900)

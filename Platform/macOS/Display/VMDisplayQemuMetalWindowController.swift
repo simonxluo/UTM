@@ -527,11 +527,23 @@ extension VMDisplayQemuMetalWindowController {
         updateGuestResolution(for: window)
     }
 
+    static func resolutionAfterFullScreenChange(_ saved: UTMRegistryEntry.Resolution?, isFullScreen: Bool,
+                                                dynamic: Bool) -> UTMRegistryEntry.Resolution? {
+        // Keep the user's latest choice if SPICE disconnects between entering and leaving full screen.
+        guard dynamic || saved != nil else { return nil }
+        var resolution = saved ?? UTMRegistryEntry.Resolution()
+        resolution.isFullscreen = isFullScreen
+        return resolution
+    }
+
     private func finishFullScreenTransition(_ fullScreen: Bool) {
         isFullScreen = fullScreen
-        guard isDisplaySizeDynamic, let window = window else { return }
-        // Keep the last windowed guest size even if SPICE never acknowledges the transition.
-        vm.registryEntry.resolutionSettings[id, default: UTMRegistryEntry.Resolution()].isFullscreen = fullScreen
+        guard displayConfig?.isDynamicResolution == true, let window = window else { return }
+        let saved = vm.registryEntry.resolutionSettings[id]
+        if let updated = Self.resolutionAfterFullScreenChange(saved, isFullScreen: fullScreen, dynamic: isDisplaySizeDynamic), updated != saved {
+            vm.registryEntry.resolutionSettings[id] = updated
+        }
+        guard isDisplaySizeDynamic else { return }
         window.contentView?.layoutSubtreeIfNeeded()
         scheduleDynamicResize(for: window)
     }

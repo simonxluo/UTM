@@ -231,6 +231,28 @@ import XCTest
 
     // MARK: Network
 
+    #if os(macOS)
+    /// A shared NIC must never silently become a user-mode NIC in a build without vmnet.
+    func testSharedVirtioNetworkKeepsItsBackendAndAddress() throws {
+        let config = configuration(architecture: .aarch64, target: QEMUTarget_aarch64.virt)
+        var card = try XCTUnwrap(config.networks.first)
+        card.mode = .shared
+        card.hardware = QEMUNetworkDevice_aarch64.virtio_net_pci
+        card.macAddress = "02:00:00:00:00:07"
+        config.networks = [card]
+
+        for hasEntitlement in [false, true] {
+            UTMCapabilities.current = hasEntitlement ? [.hasVmnetEntitlement] : []
+            let args = arguments(config)
+            XCTAssertTrue(card.isVmnet)
+            XCTAssertEqual(args.values(of: "-netdev"), ["vmnet-shared,id=net0"])
+            let device = try XCTUnwrap(args.value(of: "-device", containing: "netdev=net0"))
+            XCTAssertTrue(device.hasPrefix("virtio-net-pci,"))
+            XCTAssertTrue(QEMUArgumentList.options(device).contains("mac=02:00:00:00:00:07"))
+        }
+    }
+    #endif
+
     /// eTSEC, the first PowerPC card in the list, is a sysbus device that only ppce500 can
     /// take; on any other machine QEMU refused to start: "Parameter 'driver' expects a
     /// dynamic sysbus device type for the machine" (#7592).

@@ -4,7 +4,7 @@ set -e
 command -v realpath >/dev/null 2>&1 || realpath() {
     [[ $1 = /* ]] && echo "$1" || echo "$PWD/${1#./}"
 }
-BASEDIR="$(dirname "$(realpath $0)")"
+BASEDIR="$(dirname "$(realpath "$0")")"
 
 usage () {
     echo "Usage: $(basename $0)  [-t teamid] [-k SDK] [-s scheme] [-a architecture] [-o output]"
@@ -14,6 +14,7 @@ usage () {
     echo "  -s scheme        Target scheme. Default iOS/macOS depending on platform. [iOS|iOS-TCI|iOS-Remote|macOS]"
     echo "  -a architecture  Target architecture. Default arm64. [arm64|x86_64]"
     echo "  -o output        Output archive path. Default is current directory."
+    echo "  Set UTM_MACOS_SPICE_PACKAGES to a dedicated absolute package path for the macOS renderer patch."
     echo ""
     exit 1
 }
@@ -91,8 +92,14 @@ if [ ! -z "$TEAM_IDENTIFIER" ]; then
     TEAM_IDENTIFIER_PREFIX="TeamIdentifierPrefix=${TEAM_IDENTIFIER}."
 fi
 
-xcodebuild archive -archivePath "$OUTPUT" -scheme "$SCHEME" -destination "generic/platform=$PLATFORM" ARCHS="$ARCH" -configuration Release -skipPackagePluginValidation CODE_SIGNING_ALLOWED=NO $TEAM_IDENTIFIER_PREFIX
-BUILT_PATH=$(find $OUTPUT.xcarchive -name '*.app' -type d | head -1)
+if [ "$SDK" = macosx ] && [ -n "$UTM_MACOS_SPICE_PACKAGES" ]; then
+    sh "$BASEDIR/prepare_macos_spice.sh"
+    set -- -clonedSourcePackagesDirPath "$UTM_MACOS_SPICE_PACKAGES" \
+        -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
+        'OTHER_SWIFT_FLAGS=$(inherited) -DUTM_SPICE_HOST_CURSOR'
+fi
+xcodebuild archive -archivePath "$OUTPUT" -scheme "$SCHEME" -destination "generic/platform=$PLATFORM" ARCHS="$ARCH" -configuration Release -skipPackagePluginValidation CODE_SIGNING_ALLOWED=NO $TEAM_IDENTIFIER_PREFIX "$@"
+BUILT_PATH=$(find "$OUTPUT.xcarchive" -name '*.app' -type d | head -1)
 # Only retain the target architecture to address < iOS 15 crash & save disk space
 if [ "$SDK" == "iphoneos" ]; then
     find "$BUILT_PATH" -type f -path '*/Frameworks/*.dylib' | while read FILE; do

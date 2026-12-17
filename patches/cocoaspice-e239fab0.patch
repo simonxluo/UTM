@@ -1,0 +1,652 @@
+diff --git a/Sources/CocoaSpice/CSCursor.m b/Sources/CocoaSpice/CSCursor.m
+index e1030ab..6f67f24 100644
+--- a/Sources/CocoaSpice/CSCursor.m
++++ b/Sources/CocoaSpice/CSCursor.m
+@@ -20,6 +20,9 @@
+ #import "CSDisplay+Renderer_Protected.h"
+ #import <glib.h>
+ #import <spice-client.h>
++#if TARGET_OS_OSX
++#import <AppKit/AppKit.h>
++#endif
+ 
+ @interface CSCursor ()
+ 
+@@ -31,6 +34,21 @@ @interface CSCursor ()
+ @property (nonatomic, readwrite) BOOL cursorHidden;
+ @property (nonatomic) CGPoint mouseGuest;
+ 
++#if TARGET_OS_OSX
++// The SPICE thread owns the shape and visibility state.
++@property (nonatomic, strong, nullable) NSObject *hostSession;
++@property (nonatomic, nullable) NSData *hostPixels;
++@property (nonatomic) CGSize hostSize;
++@property (nonatomic) CGPoint hostHotspot;
++@property (nonatomic) BOOL clientMode;
++@property (nonatomic) BOOL hostVisible;
++@property (nonatomic) BOOL hostInverted;
++// AppKit objects are constructed and published on the main thread only.
++@property (atomic, strong, nullable) NSObject *requestedHostSession;
++@property (nonatomic, nullable) NSCursor *cachedHostCursor;
++@property (atomic, readwrite, strong, nullable) NSCursor *hostCursor;
++#endif
++
+ @property (nonatomic, nullable, readwrite) id<MTLTexture> texture;
+ @property (nonatomic, readwrite) NSUInteger numVertices;
+ @property (nonatomic, nullable, readwrite) id<MTLBuffer> vertices;
+@@ -39,6 +57,156 @@ @interface CSCursor ()
+ 
+ @implementation CSCursor
+ 
++#if TARGET_OS_OSX
++#pragma mark - AppKit cursor
++
++@synthesize isInhibited = _isInhibited;
++
++- (BOOL)isInhibited {
++    @synchronized (self) {
++        return _isInhibited;
++    }
++}
++
++- (void)setIsInhibited:(BOOL)inhibited {
++    @synchronized (self) {
++        if (_isInhibited == inhibited) {
++            return;
++        }
++        _isInhibited = inhibited;
++    }
++    [CSMain.sharedInstance asyncWith:^{
++        [self.display invalidate];
++    }];
++}
++
++- (BOOL)hostCursorEnabled {
++    return self.requestedHostSession != nil;
++}
++
++- (void)setHostCursorEnabled:(BOOL)enabled {
++    NSAssert(NSThread.isMainThread, @"Change host cursor settings on the main thread");
++    if (enabled == self.hostCursorEnabled) {
++        return;
++    }
++
++    // A delayed AppKit update must not survive a disable and re-enable.
++    NSObject *session = enabled ? [NSObject new] : nil;
++    self.requestedHostSession = session;
++    self.cachedHostCursor = nil;
++    if (self.hostCursor) {
++        self.hostCursor = nil;
++    }
++    [CSMain.sharedInstance asyncWith:^{
++        if (session != self.requestedHostSession) {
++            return;
++        }
++        self.hostSession = session;
++        self.hostPixels = nil;
++        self.hostVisible = NO;
++        if (session && self.channel && self.display) {
++            // Restore an already visible shape without changing the guest's
++            // visibility or uploading its software texture a second time.
++            SpiceCursorShape *shape = NULL;
++            g_object_get(G_OBJECT(self.channel), "cursor", &shape, NULL);
++            if (shape) {
++                [self setHostShape:shape];
++                g_boxed_free(SPICE_TYPE_CURSOR_SHAPE, shape);
++            }
++        }
++    }];
++}
++
++static NSCursor *cs_create_host_cursor(NSData *pixels, CGSize size, CGPoint hotspot, BOOL inverted) {
++    NSCAssert(NSThread.isMainThread, @"AppKit cursor must be created on the main thread");
++    if (!pixels) {
++        return nil;
++    }
++    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
++        pixelsWide:size.width pixelsHigh:size.height bitsPerSample:8 samplesPerPixel:4
++        hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
++        bitmapFormat:NSBitmapFormatAlphaNonpremultiplied bytesPerRow:size.width * 4 bitsPerPixel:32];
++    uint8_t *dst = rep.bitmapData;
++    if (!dst) {
++        return nil;
++    }
++    // Match BGRA8Unorm sampling and the optional .bgra swizzle in CSShaders.
++    const uint8_t *src = pixels.bytes;
++    BOOL visible = NO;
++    for (NSUInteger i = 0; i < pixels.length; i += 4) {
++        dst[i] = src[i + (inverted ? 0 : 2)];
++        dst[i + 1] = src[i + 1];
++        dst[i + 2] = src[i + (inverted ? 2 : 0)];
++        dst[i + 3] = src[i + 3];
++        visible |= src[i + 3] != 0;
++    }
++    if (!visible) {
++        return nil;
++    }
++    NSImage *image = [[NSImage alloc] initWithSize:size];
++    [image addRepresentation:rep];
++    return [[NSCursor alloc] initWithImage:image hotSpot:hotspot];
++}
++
++// Called in SPICE order. Moving or hiding the cursor never recreates the image.
++- (void)updateHostCursor:(BOOL)shapeChanged {
++    NSObject *session = self.hostSession;
++    if (!session) {
++        return;
++    }
++    BOOL visible = self.hostPixels && self.display && self.clientMode && !self.cursorHidden;
++    BOOL inverted = self.isInverted;
++    BOOL rebuild = shapeChanged || (self.hostPixels && self.hostInverted != inverted);
++    if (!rebuild && visible == self.hostVisible) {
++        return;
++    }
++    self.hostVisible = visible;
++    self.hostInverted = inverted;
++    NSData *pixels = self.hostPixels;
++    CGSize size = self.hostSize;
++    CGPoint hotspot = self.hostHotspot;
++    __weak CSCursor *weakSelf = self;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        CSCursor *cursor = weakSelf;
++        if (!cursor || cursor.requestedHostSession != session) {
++            return;
++        }
++        if (rebuild) {
++            cursor.cachedHostCursor = cs_create_host_cursor(pixels, size, hotspot, inverted);
++        }
++        NSCursor *next = visible ? cursor.cachedHostCursor : nil;
++        if (cursor.hostCursor != next) {
++            cursor.hostCursor = next;
++        }
++    });
++}
++
++- (void)setHostShape:(const SpiceCursorShape *)shape {
++    if (!self.hostSession) {
++        return;
++    }
++    if (!shape || !shape->data || !shape->width || !shape->height ||
++        shape->width > 256 || shape->height > 256 ||
++        shape->hot_spot_x >= shape->width || shape->hot_spot_y >= shape->height) {
++        self.hostPixels = nil;
++        [self updateHostCursor:YES];
++        return;
++    }
++    CGSize size = CGSizeMake(shape->width, shape->height);
++    CGPoint hotspot = CGPointMake(shape->hot_spot_x, shape->hot_spot_y);
++    NSUInteger length = shape->width * shape->height * 4;
++    BOOL changed = !CGSizeEqualToSize(self.hostSize, size) ||
++        !CGPointEqualToPoint(self.hostHotspot, hotspot) || self.hostPixels.length != length ||
++        memcmp(self.hostPixels.bytes, shape->data, length) != 0;
++    if (changed) {
++        self.hostPixels = [NSData dataWithBytes:shape->data length:length];
++        self.hostSize = size;
++        self.hostHotspot = hotspot;
++    }
++    [self updateHostCursor:changed];
++}
++#endif
++
+ #pragma mark - Cursor events
+ 
+ static void cs_cursor_invalidate(CSCursor *self)
+@@ -55,6 +223,9 @@ static void cs_cursor_set(SpiceCursorChannel *channel,
+     
+     g_object_get(G_OBJECT(channel), "cursor", &cursor_shape, NULL);
+     if (G_UNLIKELY(cursor_shape == NULL || cursor_shape->data == NULL)) {
++#if TARGET_OS_OSX
++        [self setHostShape:NULL];
++#endif
+         if (cursor_shape != NULL) {
+             g_boxed_free(SPICE_TYPE_CURSOR_SHAPE, cursor_shape);
+         }
+@@ -67,9 +238,16 @@ static void cs_cursor_set(SpiceCursorChannel *channel,
+         [self rebuildCursorWithSize:newSize center:hotspot];
+     }
+     [self drawCursor:cursor_shape->data];
+-    // this has to be after drawCursor: which runs in the same serial queue
+-    g_boxed_free(SPICE_TYPE_CURSOR_SHAPE, cursor_shape);
++#if TARGET_OS_OSX
++    // A display rebind is not a guest request to unhide a cursor.
++    if (pspec) {
++        self.cursorHidden = NO;
++    }
++    [self setHostShape:cursor_shape];
++#else
+     self.cursorHidden = NO;
++#endif
++    g_boxed_free(SPICE_TYPE_CURSOR_SHAPE, cursor_shape);
+     cs_cursor_invalidate(self);
+ }
+ 
+@@ -82,6 +260,9 @@ static void cs_cursor_move(SpiceCursorChannel *channel, gint x, gint y, gpointer
+     /* apparently we have to restore cursor when "cursor_move" */
+     if (self.hasCursor) {
+         self.cursorHidden = NO;
++#if TARGET_OS_OSX
++        [self updateHostCursor:NO];
++#endif
+     }
+     
+     cs_cursor_invalidate(self);
+@@ -92,6 +273,9 @@ static void cs_cursor_hide(SpiceCursorChannel *channel, gpointer data)
+     CSCursor *self = (__bridge CSCursor *)data;
+     
+     self.cursorHidden = YES;
++#if TARGET_OS_OSX
++    [self updateHostCursor:NO];
++#endif
+     cs_cursor_invalidate(self);
+ }
+ 
+@@ -101,6 +285,9 @@ static void cs_cursor_reset(SpiceCursorChannel *channel, gpointer data)
+     
+     SPICE_DEBUG("[CocoaSpice] %s",  __FUNCTION__);
+     [self destroyCursor];
++#if TARGET_OS_OSX
++    [self setHostShape:NULL];
++#endif
+     cs_cursor_invalidate(self);
+ }
+ 
+@@ -114,6 +301,10 @@ static void cs_update_mouse_mode(SpiceChannel *channel, gpointer data)
+     g_object_get(channel, "mouse-mode", &mouse_mode, NULL);
+     SPICE_DEBUG("[CocoaSpice] mouse mode %u", mouse_mode);
+     
++#if TARGET_OS_OSX
++    self.clientMode = mouse_mode == SPICE_MOUSE_MODE_CLIENT;
++    [self updateHostCursor:NO];
++#endif
+     if (mouse_mode == SPICE_MOUSE_MODE_SERVER) {
+         self.mouseGuest = CGPointMake(-1, -1);
+     }
+@@ -135,10 +326,35 @@ - (void)setSpiceMain:(SpiceMainChannel *)spiceMain {
+                          G_CALLBACK(cs_update_mouse_mode), (__bridge void *)self);
+         cs_update_mouse_mode(SPICE_CHANNEL(spiceMain), (__bridge void *)self);
+     }
++#if TARGET_OS_OSX
++    else {
++        self.clientMode = NO;
++        [self updateHostCursor:NO];
++    }
++#endif
+ }
+ 
+ - (void)setDisplay:(CSDisplay *)display {
++#if TARGET_OS_OSX
++    // CSDisplay may rebind its device from the AppKit thread.
++    if (!CSMain.sharedInstance.isCurrentContextMain) {
++        __weak CSDisplay *weakDisplay = display;
++        [CSMain.sharedInstance asyncWith:^{
++            CSDisplay *target = weakDisplay;
++            if (target ? target.cursor == self : self.display.cursor != self) {
++                self.display = target;
++            }
++        }];
++        return;
++    }
++#endif
+     _display = display;
++#if TARGET_OS_OSX
++    if (!display) {
++        [self setHostShape:NULL];
++        return;
++    }
++#endif
+     cs_cursor_set(self.channel, NULL, (__bridge void *)self);
+ }
+ 
+@@ -285,6 +501,15 @@ - (void)drawCursor:(const void *)buffer {
+ - (void)moveTo:(CGPoint)point {
+     [CSMain.sharedInstance asyncWith:^{
+         self.mouseGuest = point;
++#if TARGET_OS_OSX
++        // A scanout may switch from the canvas to GL without a new shape.
++        if (self.hostPixels && self.hostInverted != self.isInverted) {
++            [self updateHostCursor:NO];
++        }
++        if (self.isInhibited) {
++            return;
++        }
++#endif
+         cs_cursor_invalidate(self);
+     }];
+ }
+diff --git a/Sources/CocoaSpice/CSDisplay+Renderer.m b/Sources/CocoaSpice/CSDisplay+Renderer.m
+index 95ccdb5..6699a73 100644
+--- a/Sources/CocoaSpice/CSDisplay+Renderer.m
++++ b/Sources/CocoaSpice/CSDisplay+Renderer.m
+@@ -28,6 +28,10 @@ @interface CSDisplay ()
+ 
+ @implementation CSDisplay (Renderer)
+ 
++- (BOOL)isRendererAttached:(id<CSRenderer>)renderer {
++    return [self.renderers containsObject:renderer];
++}
++
+ - (void)addRenderer:(id<CSRenderer>)renderer {
+     NSArray<id<CSRenderer>> *renderers = self.renderers;
+     if (![renderers containsObject:renderer]) {
+diff --git a/Sources/CocoaSpice/CSDisplay.m b/Sources/CocoaSpice/CSDisplay.m
+index 656fc1d..126756c 100644
+--- a/Sources/CocoaSpice/CSDisplay.m
++++ b/Sources/CocoaSpice/CSDisplay.m
+@@ -59,6 +59,9 @@ @interface CSDisplay ()
+ @property (atomic, nullable) id<MTLTexture> presentTexture;
+ @property (nonatomic) BOOL shadowNeedsFullCopy;
+ 
++// Only accessed on the SPICE context, like the GL screenshot path.
++@property (nonatomic, strong, nullable) CIContext *screenshotContext;
++
+ // CSRenderSource properties
+ @property (nonatomic, nullable, readwrite) id<MTLTexture> canvasTexture;
+ @property (nonatomic, nullable, readwrite) id<MTLTexture> glTexture;
+@@ -107,6 +110,7 @@ static void cs_primary_destroy(SpiceDisplayChannel *channel, gpointer data) {
+         dispatch_semaphore_wait(invalidateComplete, DISPATCH_TIME_FOREVER);
+     }
+     [self disableScanout];
++    self.screenshotContext = nil;
+     // the copy is only meaningful while there is a scanout to copy, and it is
+     // a full sized private allocation we would otherwise hold onto forever
+     self.shadowTexture = nil;
+@@ -246,6 +250,7 @@ - (void)setDevice:(id<MTLDevice>)device {
+     }
+     [CSMain.sharedInstance asyncWith:^{
+         _device = device;
++        self.screenshotContext = nil;
+         // the shadow buffer belongs to the old device
+         self.shadowTexture = nil;
+         self.presentTexture = nil;
+@@ -319,7 +324,11 @@ - (void)screenshotWithCompletion:(screenshotCallback_t)completion {
+             // this the image reads as fully transparent
+             ciimage = [ciimage imageBySettingAlphaOneInExtent:ciimage.extent];
+             CIImage *flipped = [ciimage imageByApplyingOrientation:kCGImagePropertyOrientationDownMirrored];
+-            CIContext *cictx = self.device ? [CIContext contextWithMTLDevice:self.device] : [CIContext context];
++            // Initializing a Metal context on every preview blocks SPICE callbacks.
++            if (self.device && !self.screenshotContext) {
++                self.screenshotContext = [CIContext contextWithMTLDevice:self.device options:@{ kCIContextCacheIntermediates: @NO }];
++            }
++            CIContext *cictx = self.screenshotContext ?: [CIContext context];
+             img = [cictx createCGImage:flipped fromRect:flipped.extent];
+         }
+ 
+diff --git a/Sources/CocoaSpice/include/CSCursor.h b/Sources/CocoaSpice/include/CSCursor.h
+index 0061697..1afed95 100644
+--- a/Sources/CocoaSpice/include/CSCursor.h
++++ b/Sources/CocoaSpice/include/CSCursor.h
+@@ -17,6 +17,10 @@
+ #import "CSChannel.h"
+ @import CocoaSpiceRenderer;
+ 
++#if TARGET_OS_OSX
++#import <AppKit/NSCursor.h>
++#endif
++
+ @class CSDisplay;
+ 
+ NS_ASSUME_NONNULL_BEGIN
+@@ -30,6 +34,15 @@ NS_ASSUME_NONNULL_BEGIN
+ /// You can add an observer on this property to detect when the cursor size changes.
+ @property (nonatomic, readonly) CGSize cursorSize;
+ 
++#if TARGET_OS_OSX
++/// Opt in on the main thread to publishing AppKit cursor shapes. Defaults to NO.
++@property (atomic) BOOL hostCursorEnabled;
++
++/// The visible client-mode cursor at one point per guest pixel, independent of
++/// isInhibited. Observe on the main thread. A nil value requires software drawing.
++@property (atomic, readonly, strong, nullable) NSCursor *hostCursor;
++#endif
++
+ /// Set this to true to not render the cursor only if client side cusor rendering is supported.
+ /// If it is not supported, this will do nothing.
+ @property (nonatomic, assign) BOOL isInhibited;
+diff --git a/Sources/CocoaSpiceRenderer/CSMetalRenderer.m b/Sources/CocoaSpiceRenderer/CSMetalRenderer.m
+index 9c7bad9..41ac16a 100644
+--- a/Sources/CocoaSpiceRenderer/CSMetalRenderer.m
++++ b/Sources/CocoaSpiceRenderer/CSMetalRenderer.m
+@@ -40,8 +40,8 @@ @interface _CSRendererSourceData : NSObject<CSRenderSource>
+ @property (nonatomic, strong, readonly) _CSRendererSourceData *cursorSource;
+ 
+ - (instancetype)init NS_UNAVAILABLE;
+-- (nullable instancetype)initWithRenderSource:(id<CSRenderSource>)renderSource device:(id<MTLDevice>)device;
+-- (nullable instancetype)initWithRenderSource:(id<CSRenderSource>)renderSource atOffset:(CGPoint)offset device:(id<MTLDevice>)device NS_DESIGNATED_INITIALIZER;
++- (nullable instancetype)initWithRenderSource:(id<CSRenderSource>)renderSource;
++- (nullable instancetype)initWithRenderSource:(id<CSRenderSource>)renderSource atOffset:(CGPoint)offset visible:(BOOL)visible NS_DESIGNATED_INITIALIZER;
+ 
+ @end
+ 
+@@ -52,33 +52,34 @@ @implementation _CSRendererSourceData
+ /// Retain a copy of the render source data
+ /// - Parameter renderSource: Render source to read from
+ - (nullable instancetype)initWithRenderSource:(id<CSRenderSource>)renderSource {
+-    return [self initWithRenderSource:renderSource atOffset:CGPointZero];
++    self = [self initWithRenderSource:renderSource atOffset:CGPointZero visible:renderSource.isVisible];
++    if (self) {
++        // Only the display has an overlay. A cursor never has a cursor of its own.
++        id<CSRenderSource> cursor = renderSource.cursorSource;
++        if (cursor.isVisible) {
++            _cursorSource = [[_CSRendererSourceData alloc] initWithRenderSource:cursor atOffset:_offset visible:YES];
++        }
++    }
++    return self;
+ }
+ 
+ /// Retain a copy of the render source data
+ /// - Parameters:
+ ///   - renderSource: Render source to read from
+ ///   - offset: Offset to add to `viewportOrigin`, can be zero
+-- (nullable instancetype)initWithRenderSource:(id<CSRenderSource>)renderSource atOffset:(CGPoint)offset {
+-    id<CSRenderSource> cursorSource = renderSource.cursorSource;
++- (nullable instancetype)initWithRenderSource:(id<CSRenderSource>)renderSource atOffset:(CGPoint)offset visible:(BOOL)visible {
+     if (self = [super init]) {
+-        _offset = CGPointMake(renderSource.offset.x +
+-                              offset.x,
+-                              renderSource.offset.y +
+-                              offset.y);
++        CGPoint sourceOffset = renderSource.offset;
++        _offset = CGPointMake(sourceOffset.x + offset.x, sourceOffset.y + offset.y);
+         _vertices = renderSource.vertices;
+         _numVertices = renderSource.numVertices;
+         _texture = renderSource.texture;
+         _hasAlpha = renderSource.hasAlpha;
+         _isInverted = renderSource.isInverted;
+-        _isVisible = renderSource.isVisible;
++        _isVisible = visible;
+         if (!_vertices || !_texture) {
+             return nil;
+         }
+-        if (cursorSource) {
+-            _cursorSource = [[_CSRendererSourceData alloc] initWithRenderSource:cursorSource
+-                                                                       atOffset:renderSource.offset];
+-        }
+     }
+     return self;
+ }
+@@ -109,6 +110,9 @@ @implementation CSMetalRenderer
+ 
+     // The command Queue from which we'll obtain command buffers
+     id<MTLCommandQueue> _commandQueue;
++
++    // Main thread only. Keep the last pending canvas blit until submission.
++    id<MTLCommandBuffer> _pendingCopy;
+ }
+ 
+ @synthesize device = _device;
+@@ -231,11 +235,61 @@ - (void)_addDrawCompletion:(completionCallback_t)completion {
+ }
+ 
+ /// Must be called from main thread
+-- (void)_completeDraw {
+-    for (completionCallback_t completion in _renderCompletions) {
++- (void)_completeDraw:(NSMutableArray<completionCallback_t> *)completions {
++    for (completionCallback_t completion in completions) {
+         completion();
+     }
+-    [self.renderCompletions removeAllObjects];
++    [completions removeAllObjects];
++}
++
++- (void)_attachCompletions:(id<MTLCommandBuffer>)commandBuffer {
++    // Normal GL invalidations have already acknowledged the scanout copy.
++    // Only complete requests belonging to this submission, never a later frame.
++    if (_renderCompletions.count) {
++        NSMutableArray<completionCallback_t> *submitted = _renderCompletions;
++        _renderCompletions = [NSMutableArray array];
++        _pendingCopy = nil;
++        [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> commandBuffer) {
++            dispatch_async(dispatch_get_main_queue(), ^{
++                [self _completeDraw:submitted];
++            });
++        }];
++    }
++}
++
++// On detach no further draws are guaranteed. Never wait on the main thread,
++// and never let a late copy consume a replacement display's callbacks.
++- (void)_cancelDraw:(NSMutableArray<completionCallback_t> *)batch afterCopy:(id<MTLCommandBuffer>)copy {
++    if (!copy) {
++        [self _completeDraw:batch];
++        return;
++    }
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++        [copy waitUntilCompleted];
++        dispatch_async(dispatch_get_main_queue(), ^{
++            [self _completeDraw:batch];
++        });
++    });
++}
++
++// The view can stop drawing immediately on detach. Order the pending batch
++// after any canvas blits without waiting on, or acquiring, a drawable.
++- (void)_finishPendingCopies {
++    if (!_renderCompletions.count) {
++        return;
++    }
++    id<MTLCommandBuffer> fence = [_commandQueue commandBuffer];
++    if (fence) {
++        fence.label = @"Complete Pending Copies";
++        [self _attachCompletions:fence];
++        [fence commit];
++    } else {
++        NSMutableArray<completionCallback_t> *batch = _renderCompletions;
++        _renderCompletions = [NSMutableArray array];
++        id<MTLCommandBuffer> copy = _pendingCopy;
++        _pendingCopy = nil;
++        [self _cancelDraw:batch afterCopy:copy];
++    }
+ }
+ 
+ /// Create a translation+scale matrix
+@@ -274,6 +328,12 @@ static matrix_float4x4 matrix_scale_translate(CGFloat scale, CGPoint translate)
+ /// Called whenever the view needs to render a frame
+ - (void)drawInMTKView:(nonnull MTKView *)view
+ {
++    // MTKView may wait for a free drawable. Idle ticks have no frame to
++    // submit, but an outstanding completion must still take the normal path.
++    if (!self.renderNeedsUpdate && self.renderCompletions.count == 0) {
++        return;
++    }
++
+     // Obtain a renderPassDescriptor generated from the view's drawable textures
+     MTLRenderPassDescriptor *renderPassDescriptor = view.currentRenderPassDescriptor;
+     id<CAMetalDrawable> currentDrawable = view.currentDrawable;
+@@ -285,7 +345,12 @@ - (void)drawInMTKView:(nonnull MTKView *)view
+     const _CSRendererSourceData *sourceData = self.renderSourceData;
+ 
+     if (!self.renderNeedsUpdate || !sourceData.isVisible) {
+-        [self _completeDraw];
++        [self _finishPendingCopies];
++        return;
++    }
++
++    id<MTLCommandBuffer> commandBuffer = [_commandQueue commandBuffer];
++    if (!commandBuffer) {
+         return;
+     }
+ 
+@@ -294,8 +359,6 @@ - (void)drawInMTKView:(nonnull MTKView *)view
+     // an unchanged frame on every vsync forever.
+     self.renderNeedsUpdate = NO;
+ 
+-    // synchronize with rendererQueue in order to access currentCommandBuffer
+-    id<MTLCommandBuffer> commandBuffer = [_commandQueue commandBuffer];
+     commandBuffer.label = @"Draw Frame";
+ 
+     [self _renderCommand:commandBuffer
+@@ -308,11 +371,7 @@ - (void)drawInMTKView:(nonnull MTKView *)view
+ 
+     [commandBuffer presentDrawable:currentDrawable];
+ 
+-    [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> commandBuffer) {
+-        dispatch_async(dispatch_get_main_queue(), ^{
+-            [self _completeDraw];
+-        });
+-    }];
++    [self _attachCompletions:commandBuffer];
+ 
+     // Finalize rendering here & push the command buffer to the GPU
+     [commandBuffer commit];
+@@ -354,7 +413,16 @@ - (void)renderSouce:(id<CSRenderSource>)renderSource
+     [commandBuffer commit];
+ 
+     dispatch_async(dispatch_get_main_queue(), ^{
++        if ([renderSource respondsToSelector:@selector(isRendererAttached:)] && ![renderSource isRendererAttached:self]) {
++            if (completion) {
++                [self _cancelDraw:[NSMutableArray arrayWithObject:completion] afterCopy:commandBuffer];
++            }
++            return;
++        }
+         if (completion) {
++            if (commandBuffer) {
++                self->_pendingCopy = commandBuffer;
++            }
+             [self _addDrawCompletion:completion];
+         }
+         self.renderSourceData = sourceData;
+@@ -373,6 +441,12 @@ - (void)invalidateRenderSource:(id<CSRenderSource>)renderSource
+     }
+ 
+     dispatch_async(dispatch_get_main_queue(), ^{
++        if ([renderSource respondsToSelector:@selector(isRendererAttached:)] && ![renderSource isRendererAttached:self]) {
++            if (completion) {
++                completion();
++            }
++            return;
++        }
+         if (completion) {
+             [self _addDrawCompletion:completion];
+         }
+@@ -385,6 +459,7 @@ - (void)disableRender {
+     dispatch_async(dispatch_get_main_queue(), ^{
+         self.renderSourceData = nil;
+         self.renderNeedsUpdate = NO;
++        [self _finishPendingCopies];
+     });
+ }
+ 
+diff --git a/Sources/CocoaSpiceRenderer/include/CSRenderSource.h b/Sources/CocoaSpiceRenderer/include/CSRenderSource.h
+index 760c01a..7822ddf 100644
+--- a/Sources/CocoaSpiceRenderer/include/CSRenderSource.h
++++ b/Sources/CocoaSpiceRenderer/include/CSRenderSource.h
+@@ -19,6 +19,8 @@
+ 
+ NS_ASSUME_NONNULL_BEGIN
+ 
++@protocol CSRenderer;
++
+ /// Shared context between renderer and CocoaSpice.
+ @protocol CSRenderSource <NSObject>
+ 
+@@ -50,6 +52,10 @@ NS_ASSUME_NONNULL_BEGIN
+ /// Render a cursor overlaid onto this source
+ @property (nonatomic, readonly, weak) id<CSRenderSource> cursorSource;
+ 
++@optional
++/// A display may detach this renderer while a source snapshot is in transit.
++- (BOOL)isRendererAttached:(id<CSRenderer>)renderer;
++
+ @end
+ 
+ NS_ASSUME_NONNULL_END

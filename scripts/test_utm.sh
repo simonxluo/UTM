@@ -1,5 +1,7 @@
 #!/bin/sh
 # Run the UTMTests unit tests hosted by the macOS app.
+# UTM_MACOS_SPICE_PACKAGES optionally selects a private macOS package directory
+# for the CocoaSpice renderer patch. See Tests/README.md.
 #
 # The host is built as com.utmapp.test.UTM with ad-hoc signing, so it has its
 # own sandbox container and defaults and never touches an installed UTM. A dSYM
@@ -97,6 +99,13 @@ else
     BUNDLE=UTMTests
     set -- "$@" PRODUCT_BUNDLE_PREFIX=com.utmapp.test CODE_SIGN_IDENTITY_MAC=- DEVELOPER_ACCOUNT_VM_ACCESS=NO \
         PROVISIONING_PROFILE_SPECIFIER_MAC= PROVISIONING_PROFILE_SPECIFIER_HELPER= PROVISIONING_PROFILE_SPECIFIER_LAUNCHER=
+fi
+
+if [ "$SCHEME" = macOS ] && [ -n "$UTM_MACOS_SPICE_PACKAGES" ]; then
+    sh scripts/prepare_macos_spice.sh
+    set -- "$@" -clonedSourcePackagesDirPath "$UTM_MACOS_SPICE_PACKAGES" \
+        -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
+        'OTHER_SWIFT_FLAGS=$(inherited) -DUTM_SPICE_HOST_CURSOR'
 fi
 
 # run the whole bundle unless the caller selects tests (a -skip-testing only narrows the bundle)

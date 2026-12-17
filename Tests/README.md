@@ -45,6 +45,29 @@ minutes to report, because XCTest symbolicates the failure by reading the debug
 map of the large `-Onone` host; with a dSYM it reports in seconds. A test that
 still stalls is reported as exceeding its allowance instead of blocking the run.
 
+### Optional macOS renderer and native pointer
+
+Use a dedicated, absolute SwiftPM directory for the patched CocoaSpice build.
+Start with an empty directory and keep it separate from your normal Xcode
+checkout. The scripts verify the pinned revision and stop on local source
+changes. If the patch changes, select a fresh directory.
+
+```sh
+export UTM_MACOS_SPICE_PACKAGES="$PWD/build/SpicePackages"
+./scripts/test_utm.sh -d "$PWD/build/tests-spice" -jobs 2
+sh scripts/performance/test-metal-renderer.sh "$UTM_MACOS_SPICE_PACKAGES/checkouts/CocoaSpice"
+```
+
+The probe extracts clean sources with Git, then compares them with the
+patched renderer using a controlled command queue. An optional second argument
+selects a previous patch as the baseline. Snapshot times measure CPU work
+and exclude GPU execution and guest frame times.
+
+Keep the variable set for `./scripts/build_utm.sh -k macosx` with your normal
+archive options. To try the native pointer, enable it in the VM's display
+settings. Captured input continues to use the guest cursor. Unset the variable
+to build with the stock dependency and use a separate derived data directory.
+
 ## Running the tests on the iOS simulator
 
 The same test files are compiled into `UTMTests-iOS`, hosted by the iOS app on

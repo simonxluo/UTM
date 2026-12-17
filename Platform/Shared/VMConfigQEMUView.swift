@@ -29,6 +29,28 @@ struct VMConfigQEMUView: View {
         }
         return FileManager.default.fileExists(atPath: debugLogURL.path)
     }
+
+    #if os(macOS) && !WITH_REMOTE
+    private typealias DirectXDriver = UTMQemuConfigurationQEMU.DirectXDriver
+
+    @ViewBuilder private var directXDriverPicker: some View {
+        let selected = config.qemu.directXDriver
+        if config.supportsDirectX || selected != nil {
+            Picker("DirectX Driver", selection: $config.qemu.directXDriver) {
+                Text("Use App Settings").tag(nil as DirectXDriver?)
+                Text("Disabled").tag(DirectXDriver.disabled as DirectXDriver?)
+                if selected == .dxmt || (config.supportsDirectX && UTMQemuVirtualMachine.isDirectXDriverAvailable(.dxmt)) {
+                    Text("DXMT").tag(DirectXDriver.dxmt as DirectXDriver?)
+                }
+                if selected == .d3dMetal || (config.supportsDirectX && UTMQemuVirtualMachine.isDirectXDriverAvailable(.d3dMetal)) {
+                    Text("D3DMetal").tag(DirectXDriver.d3dMetal as DirectXDriver?)
+                }
+            }
+            .accessibilityIdentifier(UTMAccessibilityID.Settings.directXDriver)
+            .help("Choose a DirectX driver for this virtual machine only. DXMT does not support DirectX 12.")
+        }
+    }
+    #endif
     
     var body: some View {
         VStack {
@@ -58,6 +80,14 @@ struct VMConfigQEMUView: View {
                     Toggle("Use Hypervisor", isOn: $config.qemu.hasHypervisor)
                         .help("Only available if host architecture matches the target. Otherwise, TCG emulation is used.")
                         .disabled(!config.system.architecture.hasHypervisorSupport)
+                    #if os(macOS) && !WITH_REMOTE
+                    directXDriverPicker
+                    if config.usesMetalForReadback || config.qemu.optimizeTextureReadback {
+                        Toggle("Optimize large texture readbacks", isOn: $config.qemu.optimizeTextureReadback)
+                            .accessibilityIdentifier(UTMAccessibilityID.Settings.textureReadback)
+                            .help("Use a GPU buffer to speed up large texture transfers. Small transfers can be slower.")
+                    }
+                    #endif
                     if config.qemu.hasHypervisor {
                         Toggle("Use TSO", isOn: $config.qemu.hasTSO)
                             .help("Only available when Hypervisor is used on supported hardware. TSO speeds up Intel emulation in the guest at the cost of decreased performance in general.")

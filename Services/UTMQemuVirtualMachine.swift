@@ -258,16 +258,44 @@ extension UTMQemuVirtualMachine {
         }
     }
 
-    private var directXDriver: UTMQEMUDirectXDriver {
-        get {
-            let rawValue = UserDefaults.standard.integer(forKey: "QEMUDirectXDriver")
-            let driver = UTMQEMUDirectXDriver(rawValue: rawValue) ?? .qemuDirectXDriverDefault
-            if (driver == .qemuDirectXDriverDefault || driver == .qemuDirectXDriverD3DMetal) && !Self.canRunD3DMetal {
-                // the default would pick D3DMetal whenever it is bundled
-                return .qemuDirectXDriverDXMT
+    #if os(macOS)
+    static func isDirectXDriverAvailable(_ driver: UTMQemuConfigurationQEMU.DirectXDriver) -> Bool {
+        func hasFramework(_ name: String) -> Bool {
+            let path = Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks/\(name).framework/Versions/A/\(name)")
+            return FileManager.default.isReadableFile(atPath: path.path)
+        }
+        switch driver {
+        case .disabled:
+            return true
+        case .dxmt:
+            guard #available(macOS 13, *) else { return false }
+            return hasFramework("dxmt-native")
+        case .d3dMetal:
+            guard #available(macOS 14, *) else { return false }
+            return canRunD3DMetal && hasFramework("D3DMetal") && hasFramework("d3dmetal-native")
+        }
+    }
+    #endif
+
+    @MainActor static func launchDirectXDriver(for config: UTMQemuConfiguration, environment: [String: String]) throws -> UTMQEMUDirectXDriver {
+        let driver = config.directXDriver
+        #if os(macOS)
+        if let selection = config.qemu.directXDriver {
+            // Neptune's worker architecture, capabilities and libraries must come from one driver.
+            let driverKeys: Set<String> = ["NPT_BACKEND", "NPT_CAPSET_D3D12", "NPT_CAPSET_CAPS", "D3DMETAL_FRAMEWORK_PATH",
+                                           "NPT_D3D11_LIBRARY_PATH", "NPT_D3D12_LIBRARY_PATH", "NPT_DXGI_LIBRARY_PATH"]
+            guard driverKeys.isDisjoint(with: environment.keys),
+                  driver == .qemuDirectXDriverDisabled || isDirectXDriverAvailable(selection) else {
+                throw UTMQemuVirtualMachineError.directXDriverUnavailable
             }
             return driver
         }
+        #endif
+        if (driver == .qemuDirectXDriverDefault || driver == .qemuDirectXDriverD3DMetal) && !canRunD3DMetal {
+            // The app default would pick D3DMetal whenever it is bundled.
+            return .qemuDirectXDriverDXMT
+        }
+        return driver
     }
 
     /// D3DMetal is x86_64 only, so on Apple Silicon it needs Rosetta
@@ -375,6 +403,17 @@ extension UTMQemuVirtualMachine {
             #endif
         }
 
+        // Keep the GPU arguments and worker environment together across the asynchronous TPM start.
+        let launch = try await MainActor.run {
+            #if os(macOS)
+            let rendererEnvironment = config.qemu.rendererEnvironment(environment, metal: config.usesMetalForReadback)
+            #else
+            let rendererEnvironment = environment
+            #endif
+            return (arguments: config.allArguments, renderer: rendererBackend, vulkan: try vulkanDriver,
+                    directX: try Self.launchDirectXDriver(for: config, environment: environment), environment: rendererEnvironment)
+        }
+
         // start TPM
         if await config.qemu.hasTPMDevice {
             let swtpm = UTMSWTPM()
@@ -385,23 +424,22 @@ extension UTMQemuVirtualMachine {
             self.swtpm = swtpm
         }
 
-        let allArguments = await config.allArguments
-        let arguments = allArguments.map({ $0.string })
-        let resources = allArguments.compactMap({ $0.fileUrls }).flatMap({ $0 })
+        let arguments = launch.arguments.map({ $0.string })
+        let resources = launch.arguments.compactMap({ $0.fileUrls }).flatMap({ $0 })
         let remoteBookmarks = await remoteBookmarks
 
         let system = await UTMQemuSystem(arguments: arguments, architecture: config.system.architecture.rawValue)
         system.resources = resources
         system.currentDirectoryUrl = await config.socketURL
         system.remoteBookmarks = remoteBookmarks
-        system.rendererBackend = rendererBackend
-        system.vulkanDriver = try vulkanDriver
-        system.directXDriver = directXDriver
+        system.rendererBackend = launch.renderer
+        system.vulkanDriver = launch.vulkan
+        system.directXDriver = launch.directX
         system.shmemDirectoryURL = await config.shmemDirectoryURL
         system.appSandboxGroupId = await config.sharedMemoryGroupIdentifier
         system.hasDebugLog = hasDebugLog
         // last, so it overrides any variable set above
-        system.extraEnvironment = environment
+        system.extraEnvironment = launch.environment
         try Task.checkCancellation()
 
         if isShortcut {
@@ -1174,6 +1212,7 @@ enum UTMQemuVirtualMachineError: Error {
     case keyGenerationFailed
     case vulkanNotCompatible
     case vulkanVersionNotSupported
+    case directXDriverUnavailable
     case vmnetNotEntitled
 }
 
@@ -1197,6 +1236,8 @@ extension UTMQemuVirtualMachineError: LocalizedError {
             return NSLocalizedString("The selected Vulkan driver is not compatible with the selected renderer backend.", comment: "UTMQemuVirtualMachine")
         case .vulkanVersionNotSupported:
             return NSLocalizedString("Host OS version is too old to support the selected Vulkan driver.", comment: "UTMQemuVirtualMachine")
+        case .directXDriverUnavailable:
+            return NSLocalizedString("The selected DirectX driver is unavailable. Choose Use App Settings in this virtual machine’s QEMU settings.", comment: "UTMQemuVirtualMachine")
         case .vmnetNotEntitled:
             return NSLocalizedString("This build of UTM does not have the entitlement for Shared Network, Host Only or Bridged networking. Change the network mode to Emulated VLAN.", comment: "UTMQemuVirtualMachine")
         }

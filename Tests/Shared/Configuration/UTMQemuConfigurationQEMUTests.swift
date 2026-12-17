@@ -22,6 +22,56 @@ final class UTMQemuConfigurationQEMUTests: XCTestCase {
     /// The default machine, which supports Secure Boot.
     private let system = UTMQemuConfigurationSystem()
 
+    func testDirectXDriverIsOmittedUntilSelectedAndAfterReset() throws {
+        var config = UTMQemuConfigurationQEMU()
+        let encoder = PropertyListEncoder()
+        let decoder = PropertyListDecoder()
+        func storedChoice(_ data: Data) throws -> String? {
+            let plist = try XCTUnwrap(try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+            return plist["DirectXDriver"] as? String
+        }
+        let original = try encoder.encode(config)
+        XCTAssertNil(try storedChoice(original))
+        XCTAssertNil(try decoder.decode(UTMQemuConfigurationQEMU.self, from: original).directXDriver)
+        for choice in [UTMQemuConfigurationQEMU.DirectXDriver.dxmt, .d3dMetal, .disabled] {
+            config.directXDriver = choice
+            let saved = try encoder.encode(config)
+            XCTAssertEqual(try storedChoice(saved), choice.rawValue)
+            XCTAssertEqual(try decoder.decode(UTMQemuConfigurationQEMU.self, from: saved).directXDriver, choice)
+        }
+        config.directXDriver = nil
+        XCTAssertNil(try storedChoice(encoder.encode(config)))
+    }
+
+    func testTextureReadbackIsOptInAndOmittedWhenOff() throws {
+        var config = UTMQemuConfigurationQEMU()
+        for enabled in [false, true, false] {
+            config.optimizeTextureReadback = enabled
+            let data = try PropertyListEncoder().encode(config)
+            let plist = try XCTUnwrap(try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+            XCTAssertEqual(plist["OptimizeTextureReadback"] as? Bool, enabled ? true : nil)
+            XCTAssertEqual(try PropertyListDecoder().decode(UTMQemuConfigurationQEMU.self, from: data).optimizeTextureReadback, enabled)
+        }
+    }
+
+    #if os(macOS)
+    func testReadbackRespectsRuntimeOverridesAndRenderer() {
+        let enabled = "ANGLE_FEATURE_OVERRIDES_ENABLED"
+        let disabled = "ANGLE_FEATURE_OVERRIDES_DISABLED"
+        var config = UTMQemuConfigurationQEMU()
+        let base = ["OTHER": "keep"]
+        XCTAssertEqual(config.rendererEnvironment(base, metal: true), base)
+        config.optimizeTextureReadback = true
+        XCTAssertEqual(config.rendererEnvironment(base, metal: false), base)
+        XCTAssertEqual(config.rendererEnvironment(base, metal: true),
+                       [enabled: "copyTextureToBufferForReadOptimization", "OTHER": "keep"])
+        for key in [enabled, disabled] {
+            let explicit = [key: "explicit"]
+            XCTAssertEqual(config.rendererEnvironment(explicit, metal: true), explicit)
+        }
+    }
+    #endif
+
     func testAddingATPMResetsUefiVariablesAndPreloadsSecureBootKeys() {
         var qemu = UTMQemuConfigurationQEMU()
         qemu.setTPMDevice(true, for: system)

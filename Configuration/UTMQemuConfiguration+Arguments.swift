@@ -362,7 +362,17 @@ import Virtualization // for getting network interfaces
         return UTMQEMUVulkanDriver(rawValue: rawValue) ?? .qemuVulkanDriverDefault
     }
 
-    private var directXDriver: UTMQEMUDirectXDriver {
+    var directXDriver: UTMQEMUDirectXDriver {
+        #if os(macOS)
+        if let driver = qemu.directXDriver {
+            guard supportsDirectX && !isRemoteSpice else { return .qemuDirectXDriverDisabled }
+            switch driver {
+            case .disabled: return .qemuDirectXDriverDisabled
+            case .dxmt: return .qemuDirectXDriverDXMT
+            case .d3dMetal: return .qemuDirectXDriverD3DMetal
+            }
+        }
+        #endif
         let rawValue = UserDefaults.standard.integer(forKey: "QEMUDirectXDriver")
         return UTMQEMUDirectXDriver(rawValue: rawValue) ?? .qemuDirectXDriverDefault
     }
@@ -373,14 +383,24 @@ import Virtualization // for getting network interfaces
         vulkanDriver != .qemuVulkanDriverDisabled
     }
 
-    private var isNeptuneSupported: Bool {
+    #if os(macOS)
+    var usesMetalForReadback: Bool {
+        isGLSupported && !isRemoteSpice &&
+            (rendererBackend == .qemuRendererBackendAngleMetal || rendererBackend == .qemuRendererBackendDefault)
+    }
+    #endif
+
+    var supportsDirectX: Bool {
         if #available(macOS 13, iOS 16, *) {
             return isGLSupported &&
-            (rendererBackend == .qemuRendererBackendAngleMetal || rendererBackend == .qemuRendererBackendDefault) &&
-            directXDriver != .qemuDirectXDriverDisabled
+            (rendererBackend == .qemuRendererBackendAngleMetal || rendererBackend == .qemuRendererBackendDefault)
         } else {
             return false
         }
+    }
+
+    private var isNeptuneSupported: Bool {
+        supportsDirectX && directXDriver != .qemuDirectXDriverDisabled
     }
 
     private var isSparc: Bool {

@@ -3012,3 +3012,17 @@ VMWizardOSMacView */
 /* No comment provided by engineer. */
 "Zoom" = "缩放";
 
+/* Per-VM DirectX driver */
+"Use App Settings" = "沿用应用设置";
+
+/* Per-VM DirectX driver */
+"Choose a DirectX driver for this virtual machine only. DXMT does not support DirectX 12." = "仅为此虚拟机选择 DirectX 驱动程序。DXMT 不支持 DirectX 12。";
+
+/* Per-VM DirectX driver */
+"The selected DirectX driver is unavailable. Choose Use App Settings in this virtual machine’s QEMU settings." = "所选的 DirectX 驱动程序不可用。请在此虚拟机的 QEMU 设置中选择「沿用应用设置」。";
+
+/* Metal texture transfers */
+"Optimize large texture readbacks" = "优化大块纹理读回";
+
+/* Metal texture transfers */
+"Use a GPU buffer to speed up large texture transfers. Small transfers can be slower." = "通过 GPU 缓冲区加速大块纹理传输。小块传输可能变慢。";

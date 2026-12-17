@@ -75,6 +75,72 @@ import XCTest
         QEMUArgumentList(config.allArguments)
     }
 
+    #if os(macOS)
+    private func directXConfiguration() -> UTMQemuConfiguration {
+        let config = configuration(architecture: .aarch64, target: QEMUTarget_aarch64.virt)
+        var display = UTMQemuConfigurationDisplay()
+        display.hardware = QEMUDisplayDevice_aarch64.virtio_ramfb_gl
+        config.displays = [display]
+        return config
+    }
+
+    func testDirectXOverrideIsLocalToOneVM() throws {
+        guard #available(macOS 13, *) else { throw XCTSkip("DirectX requires macOS 13") }
+        setDefaults(["QEMURendererBackend": 0, "QEMUVulkanDriver": 1, "QEMUDirectXDriver": 1])
+        let original = directXConfiguration()
+        let copy = directXConfiguration()
+        copy.qemu.directXDriver = .dxmt
+        let gpu = try XCTUnwrap(arguments(copy).value(of: "-device", containing: "virtio-ramfb-gl"))
+        XCTAssertTrue(gpu.contains("hostmem=8G,blob=true,neptune=true"), gpu)
+        XCTAssertEqual(copy.directXDriver, .qemuDirectXDriverDXMT)
+        XCTAssertEqual(original.directXDriver, .qemuDirectXDriverDisabled)
+        XCTAssertNil(arguments(original).value(of: "-device", containing: "neptune=true"))
+        copy.qemu.directXDriver = nil
+        XCTAssertNil(arguments(copy).value(of: "-device", containing: "neptune=true"))
+        setDefaults(["QEMUDirectXDriver": 3, "QEMUVulkanDriver": 0])
+        copy.qemu.directXDriver = .disabled
+        XCTAssertNotNil(arguments(original).value(of: "-device", containing: "neptune=true"))
+        XCTAssertNil(arguments(copy).value(of: "-device", containing: "neptune=true"))
+        XCTAssertNotNil(arguments(copy).value(of: "-device", containing: "venus=true"))
+        XCTAssertEqual(try UTMQemuVirtualMachine.launchDirectXDriver(for: copy, environment: [:]), .qemuDirectXDriverDisabled)
+    }
+
+    func testDirectXOverrideRequiresAnAcceleratedLocalDisplay() throws {
+        setDefaults(["QEMURendererBackend": 1, "QEMUVulkanDriver": 1])
+        let config = directXConfiguration()
+        config.qemu.directXDriver = .d3dMetal
+        XCTAssertEqual(config.directXDriver, .qemuDirectXDriverDisabled)
+        XCTAssertNil(arguments(config).value(of: "-device", containing: "neptune=true"))
+        setDefaults(["QEMURendererBackend": 2])
+        config.qemu.spiceServerPort = 5000
+        XCTAssertEqual(config.directXDriver, .qemuDirectXDriverDisabled)
+        XCTAssertNil(arguments(config).value(of: "-device", containing: "neptune=true"))
+        config.qemu.spiceServerPort = nil
+        config.displays[0].hardware = QEMUDisplayDevice_aarch64.virtio_ramfb
+        XCTAssertEqual(config.directXDriver, .qemuDirectXDriverDisabled)
+        XCTAssertNil(arguments(config).value(of: "-device", containing: "neptune=true"))
+    }
+
+    func testDirectXOverrideUsesMatchingDriverOrReportsUnavailable() throws {
+        guard #available(macOS 13, *) else { throw XCTSkip("DirectX requires macOS 13") }
+        setDefaults(["QEMURendererBackend": 2, "QEMUDirectXDriver": 1])
+        let config = directXConfiguration()
+        let customEnvironment = ["NPT_BACKEND": "custom"]
+        XCTAssertNoThrow(try UTMQemuVirtualMachine.launchDirectXDriver(for: config, environment: customEnvironment))
+        for choice in [UTMQemuConfigurationQEMU.DirectXDriver.dxmt, .d3dMetal] {
+            config.qemu.directXDriver = choice
+            XCTAssertThrowsError(try UTMQemuVirtualMachine.launchDirectXDriver(for: config, environment: customEnvironment))
+            if UTMQemuVirtualMachine.isDirectXDriverAvailable(choice) {
+                let driver = try UTMQemuVirtualMachine.launchDirectXDriver(for: config, environment: ["NPT_DEBUG": "profile"])
+                XCTAssertEqual(driver, choice == .dxmt ? .qemuDirectXDriverDXMT : .qemuDirectXDriverD3DMetal)
+                XCTAssertNotNil(arguments(config).value(of: "-device", containing: "neptune=true"))
+            } else {
+                XCTAssertThrowsError(try UTMQemuVirtualMachine.launchDirectXDriver(for: config, environment: [:]))
+            }
+        }
+    }
+    #endif
+
     // MARK: Drives
 
     /// A CD drive with nothing inserted has no file, so `file.locking=off` must not

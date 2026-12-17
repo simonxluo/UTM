@@ -30,6 +30,31 @@ struct UTMQemuConfigurationQEMU: Codable {
     
     /// If true, write standard output to debug.log in the VM bundle.
     var hasDebugLog: Bool = false
+
+    enum DirectXDriver: String, Codable {
+        case disabled = "Disabled"
+        case dxmt = "DXMT"
+        case d3dMetal = "D3DMetal"
+    }
+
+    /// A macOS driver choice for the entire VM. Omit to follow the app setting.
+    var directXDriver: DirectXDriver?
+
+    /// Large regions benefit from one buffered transfer instead of a read per row.
+    var optimizeTextureReadback = false
+
+    #if os(macOS)
+    func rendererEnvironment(_ environment: [String: String], metal: Bool) -> [String: String] {
+        let key = "ANGLE_FEATURE_OVERRIDES_ENABLED"
+        guard optimizeTextureReadback, metal, environment[key] == nil,
+              environment["ANGLE_FEATURE_OVERRIDES_DISABLED"] == nil else {
+            return environment
+        }
+        var result = environment
+        result[key] = "copyTextureToBufferForReadOptimization"
+        return result
+    }
+    #endif
     
     /// If true, use UEFI boot on supported architectures.
     var hasUefiBoot: Bool = false
@@ -89,6 +114,8 @@ struct UTMQemuConfigurationQEMU: Codable {
 
     enum CodingKeys: String, CodingKey {
         case hasDebugLog = "DebugLog"
+        case directXDriver = "DirectXDriver"
+        case optimizeTextureReadback = "OptimizeTextureReadback"
         case hasUefiBoot = "UEFIBoot"
         case hasRNGDevice = "RNGDevice"
         case hasBalloonDevice = "BalloonDevice"
@@ -109,6 +136,8 @@ struct UTMQemuConfigurationQEMU: Codable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         hasDebugLog = try values.decode(Bool.self, forKey: .hasDebugLog)
+        directXDriver = try values.decodeIfPresent(DirectXDriver.self, forKey: .directXDriver)
+        optimizeTextureReadback = try values.decodeIfPresent(Bool.self, forKey: .optimizeTextureReadback) ?? false
         hasUefiBoot = try values.decode(Bool.self, forKey: .hasUefiBoot)
         hasRNGDevice = try values.decode(Bool.self, forKey: .hasRNGDevice)
         hasBalloonDevice = try values.decode(Bool.self, forKey: .hasBalloonDevice)
@@ -131,6 +160,10 @@ struct UTMQemuConfigurationQEMU: Codable {
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(hasDebugLog, forKey: .hasDebugLog)
+        try container.encodeIfPresent(directXDriver, forKey: .directXDriver)
+        if optimizeTextureReadback {
+            try container.encode(true, forKey: .optimizeTextureReadback)
+        }
         try container.encode(hasUefiBoot, forKey: .hasUefiBoot)
         try container.encode(hasRNGDevice, forKey: .hasRNGDevice)
         try container.encode(hasBalloonDevice, forKey: .hasBalloonDevice)

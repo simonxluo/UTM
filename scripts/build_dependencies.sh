@@ -1187,6 +1187,10 @@ fi
 if [ -z "$REBUILD" ]; then
     download_all
 fi
+if [ "$PLATFORM" = "macos" ]; then
+    # Also prepare previously downloaded sources when rebuilding a sysroot.
+    sh "$BASEDIR/prepare_macos_graphics.sh" "$BUILD_DIR/$(basename "$VIRGLRENDERER_REPO")" "$BUILD_DIR/$(basename "$DXMT_REPO")"
+fi
 echo "${GREEN}Deleting old sysroot!${NC}"
 rm -rf "$PREFIX/"*
 rm -f "$BUILD_DIR/BUILD_SUCCESS"

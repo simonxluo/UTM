@@ -1,2 +1,5 @@
 # Preserve upstream context lines. prepare_macos_spice.sh checks the applied changes.
 cocoaspice-e239fab0.patch whitespace=-blank-at-eol
+# prepare_macos_graphics.sh checks the applied changes.
+dxmt-1fe2e752.patch whitespace=-blank-at-eol
+virglrenderer-dd0652b1.patch whitespace=-blank-at-eol

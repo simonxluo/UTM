@@ -125,6 +125,44 @@ identifiers in `Platform/Shared/UTMAccessibilityID.swift`, which is compiled
 into the bundle, and only by a visible label where there is no identifier yet.
 No test starts a VM.
 
+## Checking the macOS graphics dependencies
+
+The source build in `scripts/build_dependencies.sh` applies the Neptune and
+DXMT patches before building the macOS sysroot. A prebuilt sysroot keeps
+its original binaries. Rebuild the dependencies, including the render server
+that embeds Neptune, to test these changes in UTM. Use dedicated dependency
+checkouts at the revisions in `patches/sources`. The preparation step accepts
+pristine or already patched trees and refuses conflicting tracked changes.
+
+On a Mac with Xcode and Python 3, run the following from the UTM checkout.
+Use a clean virglrenderer tree for the first test, with the directx-native
+revision from its `subprojects/directx-native.wrap`.
+
+```sh
+python3 -IB scripts/performance/neptune-events.py "$VIRGL_SOURCE" "$DIRECTX_SOURCE"
+sh scripts/prepare_macos_graphics.sh "$VIRGL_SOURCE" "$DXMT_SOURCE"
+```
+
+For the DXMT comparison, initialize the `include/native/directx` submodule
+and keep the unmodified and patched release builds of `libdxmt-native.dylib`
+in separate directories. Build the baseline before preparing the sources.
+
+```sh
+python3 -IB scripts/performance/test-dxmt-draw.py "$DXMT_SOURCE" "$BASELINE_DIR" "$PATCHED_DIR" --benchmark
+python3 -IB scripts/performance/test-dxmt-texture.py "$DXMT_SOURCE" "$BASELINE_DIR" "$PATCHED_DIR"
+```
+
+Omit `--benchmark` for just the binding, depth and draw image checks.
+The timed run alternates the libraries and reports submission, completion
+and caller CPU time separately. The texture test checks pixel readback and
+Metal layout flags for initial data and uploads supplied after creation.
+On Apple family 9 hardware, noisy single-level RGBA8 inputs can use a
+different private texture layout. The first full upload of an unused texture
+may allocate a replacement before the initial allocation retires. This
+path is limited to dimensions between 512 and 2048 and skips partial updates.
+The Neptune test uses synthetic COM calls to exercise the command decoder
+and event references. These tests run without a VM and do not measure game FPS.
+
 ## Running the VM lifecycle tests
 
 `VMLifecycleTests` creates a disposable aarch64 VM with no drives and no network

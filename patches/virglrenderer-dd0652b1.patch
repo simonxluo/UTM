@@ -1,0 +1,105 @@
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -1582,7 +1582,8 @@
+       npt_dispatch_command(dispatch);
+       /* Event handles the decode substituted stay pinned for the
+        * duration of the call they were passed to. */
+-      npt_event_unpin_dispatched(ctx);
++      if (unlikely(dec->event_pin_count))
++         npt_event_unpin_dispatched(ctx, dec);
+    }
+ 
+    return !npt_cs_decoder_get_fatal(dec);
+--- a/src/neptune/npt_cs.h
++++ b/src/neptune/npt_cs.h
+@@ -213,6 +213,10 @@
+     * ring's dispatch raised concurrently. */
+    bool handle_miss;
+ 
++   /* Only event HANDLE arguments need a post-dispatch release. Keep the
++    * count next to the other per-command state for the common empty case. */
++   unsigned event_pin_count;
++
+    struct npt_cs_decoder_temp_pool temp_pool;
+ 
+    struct npt_cs_lookup_entry lookup_cache[NPT_CS_LOOKUP_CACHE_SIZE];
+@@ -226,6 +230,8 @@
+ 
+    const uint8_t *cur;
+    const uint8_t *end;
++
++   struct npt_event_proxy *event_pins[8];
+ };
+ 
+ int
+--- a/src/neptune/npt_event.c
++++ b/src/neptune/npt_event.c
+@@ -652,25 +652,17 @@
+  * reference is the last one -- and the out-of-band fence thread drops
+  * THAT one the moment the fence pops the arm.  Pin every proxy a
+  * command's decode resolves until the command's dispatch returns.
+- * Substitution and dispatch run on the same thread, so the pin list is
+- * thread-local; npt_context_dispatch_one_command drains it. */
+-#define NPT_EVENT_MAX_PINS_PER_CMD 8
+-static _Thread_local struct {
+-   struct npt_event_proxy *pr[NPT_EVENT_MAX_PINS_PER_CMD];
+-   unsigned count;
+-} event_cmd_pins;
++ * Substitution and dispatch use the same private decoder. Its list is
++ * drained by npt_context_dispatch_one_command even on a dispatch error. */
+ 
+ void
+-npt_event_unpin_dispatched(struct npt_context *ctx)
+-{
+-   if (!event_cmd_pins.count)
+-      return;
+-
+-   mtx_lock(&ctx->event_mutex);
+-   for (unsigned i = 0; i < event_cmd_pins.count; i++)
+-      npt_event_proxy_unref_locked(ctx, event_cmd_pins.pr[i], NULL);
+-   mtx_unlock(&ctx->event_mutex);
+-   event_cmd_pins.count = 0;
++npt_event_unpin_dispatched(struct npt_context *ctx, struct npt_cs_decoder *dec)
++{
++   mtx_lock(&ctx->event_mutex);
++   for (unsigned i = 0; i < dec->event_pin_count; i++)
++      npt_event_proxy_unref_locked(ctx, dec->event_pins[i], NULL);
++   mtx_unlock(&ctx->event_mutex);
++   dec->event_pin_count = 0;
+ }
+ 
+ /* Out-of-line so npt_cs.h doesn't need npt_context.h (header cycle). */
+@@ -678,7 +670,7 @@
+ npt_event_replace_by_token(struct npt_dispatch_context *dispatch,
+                             npt_object_id id)
+ {
+-   if (!id || !dispatch)
++   if (!id || !dispatch || !dispatch->decoder)
+       return NULL;
+ 
+    struct npt_context *ctx = npt_context_from_dispatch(dispatch);
+@@ -690,9 +682,10 @@
+    struct npt_event_proxy *pr = lookup_locked(ctx, token);
+    void *ret = pr ? event_fd_signal_handle(&pr->proxy) : NULL;
+    if (pr) {
+-      if (event_cmd_pins.count < NPT_EVENT_MAX_PINS_PER_CMD) {
++      struct npt_cs_decoder *dec = dispatch->decoder;
++      if (dec->event_pin_count < ARRAY_SIZE(dec->event_pins)) {
+          pr->refcount++;
+-         event_cmd_pins.pr[event_cmd_pins.count++] = pr;
++         dec->event_pins[dec->event_pin_count++] = pr;
+       } else {
+          /* No command carries this many event args; keep the handle
+           * usable but loudly unpinned rather than corrupt the list. */
+--- a/src/neptune/npt_event.h
++++ b/src/neptune/npt_event.h
+@@ -135,7 +135,8 @@
+ /* Drop the pins npt_event_replace_by_token took while decoding the
+  * current command.  Call after every dispatched command, on the decode
+  * thread that ran it. */
+-void npt_event_unpin_dispatched(struct npt_context *ctx);
++struct npt_cs_decoder;
++void npt_event_unpin_dispatched(struct npt_context *ctx, struct npt_cs_decoder *dec);
+ 
+ struct npt_dispatch_context;
+ void *npt_event_replace_by_token(struct npt_dispatch_context *dispatch,

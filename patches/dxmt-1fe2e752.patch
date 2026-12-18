@@ -1,0 +1,383 @@
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 5df605e..3136c3a 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -473,6 +473,9 @@ public:
+ class TextureUpdateCommand {
+ public:
+   ID3D11Resource *pDst;
++#if defined(DXMT_NATIVE) && defined(__arm64__)
++  bool InspectUpload = false;
++#endif
+   UINT DstSubresource;
+   Subresource Dst;
+   WMTOrigin DstOrigin;
+@@ -1926,9 +1929,18 @@ public:
+   IASetInputLayout(ID3D11InputLayout *pInputLayout) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
++    // Depth-only draws can change rasterization on depth-state changes.
++    // Geometry and tessellation pipelines can depend on the draw's index format.
++    if (cmdbuf_state == CommandBufferState::RenderPipelineReady &&
++        GetManagedShader<PipelineStage::Pixel>() && !state_.ShaderStages[PipelineStage::Geometry].Shader &&
++        state_.InputAssembler.InputLayout.ptr() == pInputLayout)
++      return;
++
+     if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
++      state_.InputAssembler.InputSlotMask = expected->GetManagedInputLayout()->input_slot_mask();
+       state_.InputAssembler.InputLayout = std::move(expected);
+     } else {
++      state_.InputAssembler.InputSlotMask = 0;
+       state_.InputAssembler.InputLayout = nullptr;
+     }
+     InvalidateRenderPipeline();
+@@ -3305,7 +3317,7 @@ public:
+     }
+     auto &UAVBindingSet = stage == PipelineStage::Compute ? state_.ComputeStageUAV.UAVs : state_.OutputMerger.UAVs;
+ 
+-    auto managed_shader = ShaderStage.Shader->GetManagedShader();
++    auto managed_shader = ShaderStage.Handle;
+     const MTL_SHADER_REFLECTION *reflection = &managed_shader->reflection();
+ 
+     bool dirty_cbuffer = ShaderStage.ConstantBuffers.any_dirty_masked(reflection->ConstantBufferSlotMask);
+@@ -3340,10 +3352,7 @@ public:
+ 
+   void
+   UpdateVertexBuffer() {
+-    if (!state_.InputAssembler.InputLayout)
+-      return;
+-
+-    uint32_t slot_mask = state_.InputAssembler.InputLayout->GetManagedInputLayout()->input_slot_mask();
++    uint32_t slot_mask = state_.InputAssembler.InputSlotMask;
+     if (slot_mask == 0) // effectively empty input layout
+       return;
+ 
+@@ -3403,6 +3412,7 @@ public:
+         if (ShaderStage.Shader.ptr() == expected.ptr()) {
+           return;
+         }
++        ShaderStage.Handle = expected->GetManagedShader();
+         ShaderStage.Shader = std::move(expected);
+         ShaderStage.ConstantBuffers.set_dirty();
+         ShaderStage.SRVs.set_dirty();
+@@ -3419,6 +3429,7 @@ public:
+         D3D11_ASSERT(0 && "unexpected shader object");
+       }
+     } else {
++      ShaderStage.Handle = nullptr;
+       ShaderStage.Shader = nullptr;
+     }
+ 
+@@ -4539,8 +4550,20 @@ public:
+         }
+       }
+       SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
++#if defined(DXMT_NATIVE) && defined(__arm64__)
++      cmd.InspectUpload = !SrcIsWriteCombined && !CopyFlags &&
++          cmd.Dst.Format == DXGI_FORMAT_R8G8B8A8_UNORM && !cmd.DstSubresource &&
++          !cmd.DstOrigin.x && !cmd.DstOrigin.y && !cmd.DstOrigin.z && cmd.DstSize.depth == 1 &&
++          cmd.DstSize.width == dst->width() && cmd.DstSize.height == dst->height() &&
++          cmd.EffectiveRows == dst->height() && cmd.EffectiveBytesPerRow == size_t(dst->width()) * 4 &&
++          this->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
++#endif
+       EmitOP([staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd),
+             bytes_per_depth_slice](ArgumentEncodingContext &enc) {
++#if defined(DXMT_NATIVE) && defined(__arm64__)
++        if (cmd.InspectUpload)
++          dst->inspectFirstUpload(staging_buffer, offset, cmd.EffectiveBytesPerRow);
++#endif
+         auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
+         auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
+         cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
+@@ -4952,8 +4975,8 @@ public:
+   template <PipelineStage Type>
+   ManagedShader
+   GetManagedShader() {
+-    auto ptr = state_.ShaderStages[Type].Shader.ptr();
+-    return ptr ? ptr->GetManagedShader() : nullptr;
++    auto &shader = state_.ShaderStages[Type];
++    return shader.Shader ? shader.Handle : nullptr;
+   };
+ 
+   template <bool IndexedDraw>
+@@ -5249,9 +5272,6 @@ public:
+         cmd.stencil_ref = stencil_ref;
+       });
+     }
+-    IMTLD3D11RasterizerState *current_rs =
+-        state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
+-    bool allow_scissor = current_rs->IsScissorEnabled();
+     if (dirty_state.any(DirtyState::Viewport)) {
+       auto viewports = AllocateCommandData<WMTViewport>(state_.Rasterizer.NumViewports);
+       for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
+@@ -5267,6 +5287,9 @@ public:
+       });
+     }
+     if (dirty_state.any(DirtyState::Scissors)) {
++      IMTLD3D11RasterizerState *current_rs =
++          state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
++      bool allow_scissor = current_rs->IsScissorEnabled();
+       auto render_target_width = state_.OutputMerger.RenderTargetWidth == 0
+                                      ? (UINT)state_.Rasterizer.viewports[0].Width
+                                      : state_.OutputMerger.RenderTargetWidth;
+diff --git a/src/d3d11/d3d11_context_state.hpp b/src/d3d11/d3d11_context_state.hpp
+index 8198b43..99a870a 100644
+--- a/src/d3d11/d3d11_context_state.hpp
++++ b/src/d3d11/d3d11_context_state.hpp
+@@ -77,6 +77,8 @@ struct D3D11ShaderStageState {
+   SamplerBindingSet Samplers;
+   ConstantBufferBindingSet ConstantBuffers;
+   Com<IMTLD3D11Shader> Shader;
++  // Non-owning handle for the lifetime of the bound shader.
++  ManagedShader Handle = nullptr;
+ };
+ 
+ struct VERTEX_BUFFER_B {
+@@ -95,6 +97,7 @@ template <> struct redundant_binding_trait<VERTEX_BUFFER_B> {
+ 
+ struct D3D11InputAssemblerStageState {
+   Com<IMTLD3D11InputLayout> InputLayout;
++  uint32_t InputSlotMask = 0;
+   BindingSet<VERTEX_BUFFER_B, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> VertexBuffers;
+   Com<D3D11ResourceCommon, false> IndexBuffer;
+   /**
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index 85ae23e..6ea864d 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -29,6 +29,9 @@
+ #ifndef _WIN32
+ #include "d3d11_texture_shared_native.hpp"
+ #include <unistd.h>
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
+ #endif
+ 
+ namespace dxmt {
+@@ -522,7 +525,28 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
+         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(renamable), pDevice)));
+   } else {
+-    initialize(texture->allocate(flags));
++    bool allow_gpu_optimized_contents = true;
++#if defined(DXMT_NATIVE) && defined(__arm64__) && TARGET_OS_OSX
++    if constexpr (std::is_same_v<typename tag::DESC1, D3D11_TEXTURE2D_DESC1>) {
++      // Stay on the standard path for arrays, views of typeless formats,
++      // shared handles, CPU-visible resources, mips and render targets.
++      if (finalDesc.BindFlags == D3D11_BIND_SHADER_RESOURCE && !finalDesc.CPUAccessFlags && !finalDesc.MiscFlags &&
++          finalDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM && finalDesc.SampleDesc.Count == 1 &&
++          !finalDesc.SampleDesc.Quality && finalDesc.TextureLayout == D3D11_TEXTURE_LAYOUT_UNDEFINED &&
++          single_subresource && finalDesc.Width >= 512 && finalDesc.Height >= 512 &&
++          finalDesc.Width <= 2048 && finalDesc.Height <= 2048 && pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9)) {
++        if (pInitialData && finalDesc.Usage == D3D11_USAGE_IMMUTABLE) {
++          allow_gpu_optimized_contents = !IsNoisyRGBA8(
++              finalDesc.Width, finalDesc.Height, pInitialData->pSysMem, pInitialData->SysMemPitch
++          );
++        } else if (!pInitialData && (finalDesc.Usage == D3D11_USAGE_DEFAULT || finalDesc.Usage == D3D11_USAGE_IMMUTABLE)) {
++          // Neptune creates an empty resource and uploads its pixels separately.
++          flags.set(TextureAllocationFlag::InspectFirstUpload);
++        }
++      }
++    }
++#endif
++    initialize(texture->allocate(flags, allow_gpu_optimized_contents));
+     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
+         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pDevice)));
+   }
+diff --git a/src/dxmt/dxmt_allocation.hpp b/src/dxmt/dxmt_allocation.hpp
+index 327946d..cda0e24 100644
+--- a/src/dxmt/dxmt_allocation.hpp
++++ b/src/dxmt/dxmt_allocation.hpp
+@@ -28,6 +28,8 @@ public:
+   void incRef();
+   void decRef();
+ 
++  bool hasBeenRetained() const { return last_retained_seq_id != 0; }
++
+   bool
+   checkRetained(uint64_t seq_id) {
+     // FIXME: is a compare-and-swap necessary?
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index c83b01f..3563d64 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -173,8 +173,54 @@ Texture::Texture(
+   fullView = TextureViewKey(viewDescriptors_[0], 0, info_.mipmap_level_count);
+ }
+ 
++#if defined(DXMT_NATIVE) && defined(__arm64__)
++// Sample adjacent RGB deltas in three directions and require color diversity.
++// Flat tiles, gradients and small repeating palettes favor Metal's default layout.
++bool
++IsNoisyRGBA8(unsigned width, unsigned height, const void *data, size_t pitch) {
++  if (!data || width < 512 || height < 512 || width > 2048 || height > 2048 || pitch < size_t(width) * 4)
++    return false;
++  const auto *bytes = static_cast<const uint8_t *>(data);
++  auto different = [](const uint8_t *a, const uint8_t *b) {
++    return std::abs(int(a[0]) - b[0]) + std::abs(int(a[1]) - b[1]) + std::abs(int(a[2]) - b[2]) >= 120;
++  };
++  unsigned horizontal = 0, vertical = 0, diagonal = 0;
++  uint64_t colors = 0;
++  for (unsigned i = 0; i < 64; i++) {
++    // A jittered 8x8 grid avoids sampling the same phase of each tile.
++    size_t x = (8 * (i % 8) + (i * 5 + i / 8) % 8) * (width - 2) / 64;
++    size_t y = (8 * (i / 8) + (i * 3) % 8) * (height - 2) / 64;
++    const auto *p = bytes + y * pitch + x * 4;
++    horizontal += different(p, p + 4);
++    vertical += different(p, p + pitch);
++    diagonal += different(p, p + 2 * pitch + 8);
++    colors |= uint64_t(1) << ((p[0] >> 6) | ((p[1] >> 6) << 2) | ((p[2] >> 6) << 4));
++  }
++  return horizontal >= 48 && vertical >= 48 && diagonal >= 48 && __builtin_popcountll(colors) >= 24;
++}
++
++// Called on the encode thread before its first access. Never rename a
++// resource already referenced by a draw, a view or a partial update.
++void
++Texture::inspectFirstUpload(WMT::Buffer buffer, uint64_t offset, unsigned pitch) {
++  auto flags = current()->flags();
++  if (!flags.test(TextureAllocationFlag::InspectFirstUpload) || current()->hasBeenRetained() ||
++      pitch != width() * 4)
++    return;
++  auto data = WMTNativeUploadRange(buffer.handle, offset, size_t(height()) * pitch);
++  if (!IsNoisyRGBA8(width(), height(), data, pitch))
++    return;
++
++  // Track dependencies between the upload and subsequent shader reads.
++  flags.clr(TextureAllocationFlag::InspectFirstUpload, TextureAllocationFlag::GpuReadonly);
++  auto replacement = allocate(flags, false);
++  if (replacement->texture().handle)
++    rename(std::move(replacement));
++}
++#endif
++
+ Rc<TextureAllocation>
+-Texture::allocate(Flags<TextureAllocationFlag> flags) {
++Texture::allocate(Flags<TextureAllocationFlag> flags, bool allow_gpu_optimized_contents) {
+   WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+   WMTTextureInfo info = info_; // copy
+   info.mach_port = 0;
+@@ -199,7 +245,8 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
+     auto buffer = device_.newBuffer(buffer_info);
+     return new TextureAllocation(this, std::move(buffer), buffer_info.memory.get(), 0, info, bytes_per_row_, flags);
+   }
+-  auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
++  auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info)
++                                                          : device_.newTexture(info, allow_gpu_optimized_contents);
+   return new TextureAllocation(this, std::move(texture), info, flags);
+ }
+ 
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index 086d716..bced2d0 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -38,6 +38,7 @@ enum class TextureAllocationFlag : uint32_t {
+   GpuManaged = 4,
+   Shared = 5,
+   ShaderReadonly = 6,
++  InspectFirstUpload = 7,
+ };
+ 
+ struct TextureViewDescriptor {
+@@ -172,6 +173,10 @@ private:
+   small_vector<TextureViewRef, 4> cached_view_;
+ };
+ 
++#if defined(DXMT_NATIVE) && defined(__arm64__)
++bool IsNoisyRGBA8(unsigned width, unsigned height, const void *data, size_t pitch);
++#endif
++
+ class Texture {
+ 
+ public:
+@@ -269,7 +274,11 @@ public:
+ 
+   TextureViewKey fullView;
+ 
+-  Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags);
++#if defined(DXMT_NATIVE) && defined(__arm64__)
++  void inspectFirstUpload(WMT::Buffer buffer, uint64_t offset, unsigned pitch);
++#endif
++
++  Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags, bool allow_gpu_optimized_contents = true);
+   Rc<TextureAllocation> import(mach_port_t mach_port);
+   /* Linear texture over a caller-provided buffer (must be constructed with
+    * the (bytes_per_image, bytes_per_row, ...) ctor).  Used by the native
+diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
+index 36630dd..3124f54 100644
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -810,7 +810,8 @@ public:
+   }
+ 
+   Reference<Texture>
+-  newTexture(WMTTextureInfo &info) {
++  newTexture(WMTTextureInfo &info, bool allow_gpu_optimized_contents = true) {
++    info.disable_gpu_optimized_contents = !allow_gpu_optimized_contents;
+     return Reference<Texture>(MTLDevice_newTexture(handle, &info));
+   }
+ 
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index c6d5063..499f8ca 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -349,9 +349,25 @@ extract_texture_descriptor(id<MTLTexture> desc, struct WMTTextureInfo *info) {
+   info->sample_count = desc.sampleCount;
+   info->usage = desc.usage;
+   info->options = (enum WMTResourceOptions)desc.resourceOptions;
+-  info->reserved = 0;
++  info->disable_gpu_optimized_contents = 0;
+ };
+ 
++#if defined(DXMT_NATIVE) && defined(__arm64__)
++const void *
++WMTNativeUploadRange(obj_handle_t handle, uint64_t offset, uint64_t bytes) {
++  id<MTLBuffer> buffer = (id<MTLBuffer>)handle;
++  // The caller reads the CPU copy of a freshly written upload buffer.
++  bool cpu_visible = buffer.storageMode == MTLStorageModeShared;
++#if TARGET_OS_OSX
++  cpu_visible |= buffer.storageMode == MTLStorageModeManaged;
++#endif
++  if (!cpu_visible || offset > buffer.length || bytes > buffer.length - offset)
++    return NULL;
++  const uint8_t *base = buffer.contents;
++  return base ? base + offset : NULL;
++}
++#endif
++
+ static NTSTATUS
+ _MTLDevice_newTexture(void *obj) {
+   struct unixcall_mtldevice_newtexture *params = obj;
+@@ -360,6 +376,10 @@ _MTLDevice_newTexture(void *obj) {
+   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+   fill_texture_descriptor(desc, info);
+ 
++#if defined(DXMT_NATIVE) && defined(__arm64__) && TARGET_OS_OSX
++  if (info->disable_gpu_optimized_contents)
++    desc.allowGPUOptimizedContents = NO;
++#endif
+   id<MTLTexture> ret = [device newTextureWithDescriptor:desc];
+   params->ret = (obj_handle_t)ret;
+   info->gpu_resource_id = [ret gpuResourceID]._impl;
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 37dd641..4f1f371 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -526,11 +526,15 @@ struct WMTTextureInfo {
+   uint32_t sample_count       : 8;
+   enum WMTTextureUsage usage  : 8;
+   enum WMTResourceOptions options;
+-  uint32_t reserved;
++  uint32_t disable_gpu_optimized_contents; // in, native device textures only (formerly reserved)
+   mach_port_t mach_port; // in/out
+   uint64_t gpu_resource_id; // out
+ };
+ 
++#if defined(DXMT_NATIVE) && defined(__arm64__)
++WINEMETAL_API const void *WMTNativeUploadRange(obj_handle_t buffer, uint64_t offset, uint64_t bytes);
++#endif
++
+ WINEMETAL_API obj_handle_t MTLDevice_newTexture(obj_handle_t device, struct WMTTextureInfo *info);
+ 
+ WINEMETAL_API obj_handle_t

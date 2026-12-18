@@ -364,7 +364,7 @@ index c78e7a3..a5ad999 100644
                                  uint64_t min_interval_ns);
  
 diff --git a/src/neptune/npt_ring.c b/src/neptune/npt_ring.c
-index 0f56d73..64296af 100644
+index 0f56d73..0c9f650 100644
 --- a/src/neptune/npt_ring.c
 +++ b/src/neptune/npt_ring.c
 @@ -266,7 +266,7 @@ npt_ring_now(void)
@@ -390,3 +390,16 @@ index 0f56d73..64296af 100644
  
           /* Cap relax_iter while feedback is pending: GPU execution
            * of a queued Signal lags by ms, so longer sleeps would
+@@ -651,6 +648,12 @@ npt_ring_notify(struct npt_ring *ring)
+ void
+ npt_ring_notify_feedback(struct npt_ring *ring)
+ {
++   /* This thread is dispatching End or Signal, so its own ring cannot
++    * already be waiting. It checks pending_count again in the idle path
++    * before parking. Leave other rings and off-ring dispatch unchanged. */
++   if (npt_ring_current() == ring)
++      return;
++
+    mtx_lock(&ring->mutex);
+    ring->feedback_notify = true;
+    cnd_broadcast(&ring->cond);

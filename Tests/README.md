@@ -169,8 +169,13 @@ and event references. On Apple Silicon it also checks feedback publication
 with a controlled clock, including forced reads, multiple pending entries,
 concurrent rings, and fence updates. An idle single ring can probe one
 pending four-byte query halfway between regular polls for its first 500 µs.
-A failed probe leaves the original polling deadline in place. These tests
-run without a VM and do not measure game FPS.
+A failed probe leaves the original polling deadline in place.
+The notification test checks that a ring skips waking itself without
+clearing an earlier notification. It also verifies peer and worker wakes.
+The benchmark reports median thread CPU time in nanoseconds per context
+notification for a worker (mode 0), one dispatching ring (mode 1) and a
+dispatching ring with a peer (mode 2). These tests run without a VM and
+do not measure game FPS.
 
 ## Running the VM lifecycle tests
 

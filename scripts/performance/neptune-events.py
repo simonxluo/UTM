@@ -49,6 +49,12 @@ def build(folder, patched):
         function(npt, 'npt_feedback.c', 'npt_feedback_poll') +
         ''.join(function(npt, 'npt_ring.c', name) for name in (
             'npt_ring_init_dispatch', 'npt_ring_store_head', 'npt_ring_submit_cmd')))
+    (folder / 'notify.inc').write_text(
+        function(npt, 'npt_ring.c', 'npt_ring_current') +
+        function(npt, 'npt_ring.c', 'npt_ring_notify_feedback') +
+        function(npt, 'npt_context.c', 'npt_context_wake_rings') +
+        '__attribute__((noinline))\n' +
+        function(npt, 'npt_context.c', 'npt_context_notify_rings_feedback'))
     inc = [folder, npt, directx / 'include'] + [
         upstream / 'src' / sub for sub in ('.', 'mesa', 'mesa/compat', 'gallium/include', 'gallium/auxiliary')]
     cc = ['xcrun', 'clang', '-std=gnu11', '-O3', '-DNDEBUG', '-fvisibility=hidden',
@@ -64,6 +70,11 @@ def build(folder, patched):
         subprocess.run(cc + [test.with_name('neptune-feedback.c'), '-Wl,-dead_strip', '-o', feedback],
                        cwd=folder, check=True)
         subprocess.run([feedback], check=True, timeout=15)
+    flags = ['-DSKIP_SELF_WAKE'] if patched else []
+    notify = folder / 'notify'
+    subprocess.run(cc + flags + [test.with_name('neptune-notify.c'), '-Wl,-dead_strip', '-o', notify],
+                   cwd=folder, check=True)
+    subprocess.run([notify], check=True, timeout=10)
     return exe
 
 
@@ -79,3 +90,16 @@ with tempfile.TemporaryDirectory() as td:
         before, after = map(statistics.median, timings)
         print(json.dumps(dict(event_stride=stride, original_ns=before, patched_ns=after,
                               reduction_percent=round((1-after/before)*100, 2), trials=timings)))
+
+    for mode in (0, 1, 2):
+        # No ring on this thread, just this ring, or this ring plus a peer.
+        times = [[], []]
+        for run in range(12):
+            for i in ((0, 1) if run % 2 == 0 else (1, 0)):
+                value = subprocess.check_output([variants[i].with_name('notify'), str(mode)],
+                                                text=True, timeout=10)
+                if run >= 2:
+                    times[i].append(float(value))
+        before, after = map(statistics.median, times)
+        print(json.dumps(dict(notify_mode=mode, original_ns=before, patched_ns=after,
+                              reduction_percent=round((1-after/before)*100, 2), trials=times)))

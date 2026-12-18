@@ -23,8 +23,12 @@ FIXTURES = {
     "d3d11_test.cpp": "d0aa730484314243cdb9e66dde30b3a700d2c8133e1c151ce972ecf3fb9a53a5",
     "shaders_dxbc.h": "e26555e2fbab788082252e1f8051bd9108752d9d4361e6ef041805b74e81a8ad",
 }
-CASES = ("draw", "indexed", "constant-buffer", "viewport", "same-layout")
-IMAGES = ["ef5e4c4b", "ef5e4c4b", "b4d786e5", "ef5e4c4b", "ef5e4c4b"]
+CASES = ("draw", "indexed", "constant-buffer", "viewport", "same-layout",
+         "no-resources", "switch-shaders", "switch-cb-srv", "unbind-rebind", "switch-srv")
+# New cases from left to right, in equal stripes, with opaque RGBA8 texels.
+# White, white/red, red/blue/green/yellow (twice), blue/yellow.
+IMAGES = ["ef5e4c4b", "ef5e4c4b", "b4d786e5", "ef5e4c4b", "ef5e4c4b",
+          "b83afff4", "d0eea368", "b039fe32", "b039fe32", "425ba486"]
 
 
 def library(value):
@@ -117,7 +121,7 @@ def main():
                 data[i].append(run(exe, libs[i], args.benchmark))
     if hashes != [digest(p) for p in libs]:
         raise RuntimeError("DXMT libraries changed during the run")
-    print("PASS bindings, depth and all five draw CRCs", *hashes)
+    print(f"PASS bindings, depth and all {len(CASES)} draw CRCs", *hashes)
     if args.benchmark:
         report(data)
 

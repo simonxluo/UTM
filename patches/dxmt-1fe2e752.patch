@@ -1,5 +1,5 @@
 diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
-index 5df605e..3136c3a 100644
+index 5df605e..9ec39c3 100644
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
 @@ -473,6 +473,9 @@ public:
@@ -31,16 +31,23 @@ index 5df605e..3136c3a 100644
        state_.InputAssembler.InputLayout = nullptr;
      }
      InvalidateRenderPipeline();
-@@ -3305,7 +3317,7 @@ public:
-     }
-     auto &UAVBindingSet = stage == PipelineStage::Compute ? state_.ComputeStageUAV.UAVs : state_.OutputMerger.UAVs;
+@@ -3300,12 +3312,11 @@ public:
+   void
+   UploadShaderStageResourceBinding() {
+     auto &ShaderStage = state_.ShaderStages[stage];
+-    if (!ShaderStage.Shader) {
++    auto managed_shader = ShaderStage.Handle;
++    if (!managed_shader || !managed_shader->has_bindings())
+       return;
+-    }
+-    auto &UAVBindingSet = stage == PipelineStage::Compute ? state_.ComputeStageUAV.UAVs : state_.OutputMerger.UAVs;
  
 -    auto managed_shader = ShaderStage.Shader->GetManagedShader();
-+    auto managed_shader = ShaderStage.Handle;
++    auto &UAVBindingSet = stage == PipelineStage::Compute ? state_.ComputeStageUAV.UAVs : state_.OutputMerger.UAVs;
      const MTL_SHADER_REFLECTION *reflection = &managed_shader->reflection();
  
      bool dirty_cbuffer = ShaderStage.ConstantBuffers.any_dirty_masked(reflection->ConstantBufferSlotMask);
-@@ -3340,10 +3352,7 @@ public:
+@@ -3340,10 +3351,7 @@ public:
  
    void
    UpdateVertexBuffer() {
@@ -52,7 +59,7 @@ index 5df605e..3136c3a 100644
      if (slot_mask == 0) // effectively empty input layout
        return;
  
-@@ -3403,6 +3412,7 @@ public:
+@@ -3403,6 +3411,7 @@ public:
          if (ShaderStage.Shader.ptr() == expected.ptr()) {
            return;
          }
@@ -60,7 +67,7 @@ index 5df605e..3136c3a 100644
          ShaderStage.Shader = std::move(expected);
          ShaderStage.ConstantBuffers.set_dirty();
          ShaderStage.SRVs.set_dirty();
-@@ -3419,6 +3429,7 @@ public:
+@@ -3419,6 +3428,7 @@ public:
          D3D11_ASSERT(0 && "unexpected shader object");
        }
      } else {
@@ -68,7 +75,7 @@ index 5df605e..3136c3a 100644
        ShaderStage.Shader = nullptr;
      }
  
-@@ -4539,8 +4550,20 @@ public:
+@@ -4539,8 +4549,20 @@ public:
          }
        }
        SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
@@ -89,7 +96,7 @@ index 5df605e..3136c3a 100644
          auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
          auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
          cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
-@@ -4952,8 +4975,8 @@ public:
+@@ -4952,8 +4974,8 @@ public:
    template <PipelineStage Type>
    ManagedShader
    GetManagedShader() {
@@ -100,7 +107,7 @@ index 5df605e..3136c3a 100644
    };
  
    template <bool IndexedDraw>
-@@ -5249,9 +5272,6 @@ public:
+@@ -5249,9 +5271,6 @@ public:
          cmd.stencil_ref = stencil_ref;
        });
      }
@@ -110,7 +117,7 @@ index 5df605e..3136c3a 100644
      if (dirty_state.any(DirtyState::Viewport)) {
        auto viewports = AllocateCommandData<WMTViewport>(state_.Rasterizer.NumViewports);
        for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
-@@ -5267,6 +5287,9 @@ public:
+@@ -5267,6 +5286,9 @@ public:
        });
      }
      if (dirty_state.any(DirtyState::Scissors)) {
@@ -141,6 +148,111 @@ index 8198b43..99a870a 100644
    BindingSet<VERTEX_BUFFER_B, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> VertexBuffers;
    Com<D3D11ResourceCommon, false> IndexBuffer;
    /**
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index ec17d04..41a5702 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -71,24 +71,20 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     PipelineCache *cache;
+     sm50_shader_t shader = nullptr;
+     Sha1Digest sha1_;
+-    MTL_SHADER_REFLECTION reflection_;
+-    MTL_SM50_SHADER_ARGUMENT *arguments_info_buffer;
+     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
+ 
+   public:
+     CachedSM50Shader(PipelineCache *cache, sm50_shader_t shader_transferred,
+                      const Sha1Digest &hash, MTL_SHADER_REFLECTION &reflection)
+-        : cache(cache), shader(shader_transferred), sha1_(hash),
+-          reflection_(reflection) {
+-      if (reflection_.NumConstantBuffers + reflection_.NumArguments) {
+-        arguments_info_buffer = (MTL_SM50_SHADER_ARGUMENT *)malloc(
+-            sizeof(MTL_SM50_SHADER_ARGUMENT) *
+-            (reflection_.NumConstantBuffers + reflection_.NumArguments));
++        : Shader(reflection), cache(cache), shader(shader_transferred), sha1_(hash) {
++      const size_t count = size_t(reflection_.NumConstantBuffers) + reflection_.NumArguments;
++      if (count) {
++        arguments_info_buffer = (MTL_SM50_SHADER_ARGUMENT *)calloc(count, sizeof(MTL_SM50_SHADER_ARGUMENT));
++        if (!arguments_info_buffer)
++          return;
+         SM50GetArgumentsInfo(shader, arguments_info_buffer,
+                              arguments_info_buffer +
+                                  reflection_.NumConstantBuffers);
+-      } else {
+-        arguments_info_buffer = nullptr;
+       }
+     }
+ 
+@@ -105,13 +101,6 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     CachedSM50Shader(const CachedSM50Shader &copy) = delete;
+ 
+     virtual sm50_shader_t handle() { return shader; };
+-    virtual MTL_SHADER_REFLECTION &reflection() { return reflection_; }
+-    virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() {
+-      return arguments_info_buffer;
+-    };
+-    virtual MTL_SM50_SHADER_ARGUMENT *arguments_info() {
+-      return arguments_info_buffer + reflection_.NumConstantBuffers;
+-    };
+     virtual CompiledShader *get_shader(ShaderVariant variant) {
+       auto c = variants.insert({variant, nullptr});
+       if (c.second) {
+@@ -224,7 +213,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       std::shared_lock<std::shared_mutex> lock(mutex_shares);
+       auto result = shaders_.find(sha1);
+       if (result != shaders_.end()) {
+-        return shaders_.at(sha1).get();
++        return result->second.get();
+       }
+     }
+     sm50_error_t err;
+@@ -236,11 +225,13 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       return nullptr;
+     }
+     auto shader = std::make_unique<CachedSM50Shader>(this, sm50, sha1, reflection);
++    if ((reflection.NumConstantBuffers || reflection.NumArguments) && !shader->has_bindings())
++      return nullptr;
+     {
+       std::unique_lock<std::shared_mutex> lock(mutex_shares);
+       auto result = shaders_.find(sha1);
+       if (result != shaders_.end()) {
+-        return shaders_.at(sha1).get();
++        return result->second.get();
+       }
+ #ifdef DXMT_DEBUG
+       shader->bytecode = malloc(BytecodeLength);
+diff --git a/src/d3d11/d3d11_shader.hpp b/src/d3d11/d3d11_shader.hpp
+index 40e6353..596ad9d 100644
+--- a/src/d3d11/d3d11_shader.hpp
++++ b/src/d3d11/d3d11_shader.hpp
+@@ -207,14 +207,24 @@ public:
+ };
+ 
+ class Shader {
++protected:
++  // Binding metadata is immutable after the cached shader is constructed.
++  MTL_SHADER_REFLECTION reflection_;
++  MTL_SM50_SHADER_ARGUMENT *arguments_info_buffer = nullptr;
++
++  explicit Shader(const MTL_SHADER_REFLECTION &reflection) : reflection_(reflection) {}
++
+ public:
+   virtual ~Shader() {};
+   /* FIXME: exposed implementation detail */
+   virtual sm50_shader_t handle() = 0;
+   /* FIXME: exposed implementation detail */
+-  virtual MTL_SHADER_REFLECTION &reflection() = 0;
+-  virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() = 0;
+-  virtual MTL_SM50_SHADER_ARGUMENT *arguments_info() = 0;
++  MTL_SHADER_REFLECTION &reflection() { return reflection_; }
++  bool has_bindings() const { return arguments_info_buffer != nullptr; }
++  MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() { return arguments_info_buffer; }
++  MTL_SM50_SHADER_ARGUMENT *arguments_info() {
++    return arguments_info_buffer ? arguments_info_buffer + reflection_.NumConstantBuffers : nullptr;
++  }
+   virtual CompiledShader *get_shader(ShaderVariant variant) = 0;
+   virtual const Sha1Digest& sha1() = 0;
+   virtual void dump() = 0;
 diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
 index 85ae23e..6ea864d 100644
 --- a/src/d3d11/d3d11_texture_device.cpp

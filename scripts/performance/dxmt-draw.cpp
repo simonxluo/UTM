@@ -161,7 +161,67 @@ static void workload(Ctx &c, ID3D11DeviceContext *ctx) {
     const float colors[2][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}};
     for (int i = 0; i < 2; ++i)
         buffer(c, D3D11_BIND_CONSTANT_BUFFER, colors[i], sizeof(colors[i]), &cb[i]);
-    ctx->PSSetConstantBuffers(0, 1, &cb[0]);
+    Com<ID3D11PixelShader> color, constant, texture;
+    Com<ID3D11ShaderResourceView> srv[2];
+    Com<ID3D11SamplerState> sampler;
+    if (mode != 5 && mode != 9)
+        ctx->PSSetConstantBuffers(0, 1, &cb[0]);
+    if (mode == 5 || mode == 6) {
+        REQUIRE(SUCCEEDED(c.device->CreatePixelShader(dxbc_ps_color, sizeof(dxbc_ps_color), nullptr, &color)));
+        if (mode == 5)
+            ctx->PSSetShader(color, nullptr, 0);
+    }
+    if (mode >= 6 && mode <= 8)
+        ctx->PSGetShader(&constant, nullptr, nullptr);
+    if (mode >= 7) {
+        REQUIRE(SUCCEEDED(c.device->CreatePixelShader(dxbc_ps_tex, sizeof(dxbc_ps_tex), nullptr, &texture)));
+        const uint8_t texels[2][4] = {{0, 0, 255, 255}, {255, 255, 0, 255}};
+        D3D11_TEXTURE2D_DESC td = {1, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                   {1, 0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE};
+        for (int i = 0; i < 2; ++i) {
+            D3D11_SUBRESOURCE_DATA init = {texels[i], 4, 0};
+            Com<ID3D11Texture2D> tex;
+            REQUIRE(SUCCEEDED(c.device->CreateTexture2D(&td, &init, &tex)));
+            REQUIRE(SUCCEEDED(c.device->CreateShaderResourceView(tex, nullptr, &srv[i])));
+        }
+        D3D11_SAMPLER_DESC sd = {};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        sd.MaxAnisotropy = 1;
+        REQUIRE(SUCCEEDED(c.device->CreateSamplerState(&sd, &sampler)));
+        ctx->PSSetSamplers(0, 1, &sampler);
+        if (mode == 9)
+            ctx->PSSetShader(texture, nullptr, 0);
+    }
+
+    auto switch_binding = [&](int i) {
+        if (mode == 6) {
+            ctx->PSSetShader((i & 1) ? constant.p : color.p, nullptr, 0);
+        } else if (mode == 9) {
+            ctx->PSSetShaderResources(0, 1, &srv[i & 1]);
+        } else {
+            if (mode == 8) {
+                ID3D11Buffer *no_buffer = nullptr;
+                ID3D11ShaderResourceView *no_view = nullptr;
+                ID3D11SamplerState *no_sampler = nullptr;
+                ctx->PSSetShader(nullptr, nullptr, 0);
+                ctx->PSSetConstantBuffers(0, 1, &no_buffer);
+                ctx->PSSetShaderResources(0, 1, &no_view);
+                ctx->PSSetSamplers(0, 1, &no_sampler);
+            }
+            int slot = (i >> 1) & 1;
+            if (i & 1) {
+                ctx->PSSetShader(texture, nullptr, 0);
+                ctx->PSSetShaderResources(0, 1, &srv[slot]);
+                if (mode == 8)
+                    ctx->PSSetSamplers(0, 1, &sampler);
+            } else {
+                ctx->PSSetShader(constant, nullptr, 0);
+                ctx->PSSetConstantBuffers(0, 1, &cb[slot]);
+            }
+        }
+    };
     D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
     Com<ID3D11Query> query;
     REQUIRE(SUCCEEDED(c.device->CreateQuery(&qd, &query)));
@@ -169,16 +229,18 @@ static void workload(Ctx &c, ID3D11DeviceContext *ctx) {
     ctx->IAGetInputLayout(&original);
     REQUIRE(original.p != nullptr);
 
-    int count = benchmark ? 2048 : 2;
+    int count = benchmark ? 2048 : 4;
     for (int round = 0; round < (benchmark ? 39 : 1); ++round) {
         auto start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         auto cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
         for (int i = 0; i < count; ++i) {
-            if (mode == 4)
+            if (mode >= 6)
+                switch_binding(i);
+            else if (mode == 4)
                 ctx->IASetInputLayout(original);
-            if (mode == 2)
+            else if (mode == 2)
                 ctx->PSSetConstantBuffers(0, 1, &cb[i & 1]);
-            if (mode == 3) {
+            else if (mode == 3) {
                 D3D11_VIEWPORT vp = {0, 0, float(15 + (i & 1)), 16, 0, 1};
                 ctx->RSSetViewports(1, &vp);
             }
@@ -203,6 +265,27 @@ static void workload(Ctx &c, ID3D11DeviceContext *ctx) {
         if (round >= 7)
             printf("time,%d,%.3f,%.3f,%.3f\n", mode, double(sent-start)/count, double(finished-start)/count, double(cpu)/count);
     }
+    // Keep the fourth stripe from the final timed draw. Replay the other three
+    // outside the timer. The fixture's extra draw repeats only stripe three.
+    if (mode >= 6) {
+        for (int i = 0; i < 3; ++i) {
+            D3D11_VIEWPORT vp = {float(i * 4), 0, 4, 16, 0, 1};
+            ctx->RSSetViewports(1, &vp);
+            switch_binding(i);
+            if (mode == 8) {
+                Com<ID3D11Buffer> bound_cb;
+                Com<ID3D11ShaderResourceView> bound_view;
+                Com<ID3D11SamplerState> bound_sampler;
+                ctx->PSGetConstantBuffers(0, 1, &bound_cb);
+                ctx->PSGetShaderResources(0, 1, &bound_view);
+                ctx->PSGetSamplers(0, 1, &bound_sampler);
+                REQUIRE(bound_cb.p == ((i & 1) ? nullptr : cb[i >> 1].p));
+                REQUIRE(bound_view.p == ((i & 1) ? srv[i >> 1].p : nullptr));
+                REQUIRE(bound_sampler.p == ((i & 1) ? sampler.p : nullptr));
+            }
+            ctx->DrawIndexed(6, 0, 0);
+        }
+    }
 }
 
 int main(int argc, char **argv) {
@@ -215,7 +298,7 @@ int main(int argc, char **argv) {
     Ctx c;
     REQUIRE(create_device(c));
     check_bindings(c);
-    for (mode = 0; mode < 5; ++mode) {
+    for (mode = 0; mode < 10; ++mode) {
         auto img = draw_and_read(c, 16, 16, kQuadFull, 6, dxbc_vs_pass, sizeof(dxbc_vs_pass),
                                  dxbc_ps_cbuf, sizeof(dxbc_ps_cbuf), DXGI_FORMAT_R8G8B8A8_UNORM, workload);
         REQUIRE(img.size() == 16 * 16 * 4);

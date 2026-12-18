@@ -59,6 +59,11 @@ def build(folder, patched):
     subprocess.run(cc + [test.with_suffix('.c'), npt/'npt_event.c', npt/'npt_cs.c',
                          '-Wl,-dead_strip', '-o', exe], cwd=folder, check=True)
     subprocess.run([exe], check=True)
+    if patched:
+        feedback = folder / 'feedback'
+        subprocess.run(cc + [test.with_name('neptune-feedback.c'), '-Wl,-dead_strip', '-o', feedback],
+                       cwd=folder, check=True)
+        subprocess.run([feedback], check=True, timeout=15)
     return exe
 
 

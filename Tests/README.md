@@ -160,8 +160,17 @@ On Apple family 9 hardware, noisy single-level RGBA8 inputs can use a
 different private texture layout. The first full upload of an unused texture
 may allocate a replacement before the initial allocation retires. This
 path is limited to dimensions between 512 and 2048 and skips partial updates.
+The draw suite also switches between shaders with no arguments, constant
+buffers, and sampled textures. Color bands verify that rebinding and clearing
+slots changes the resulting pixels.
+
 The Neptune test uses synthetic COM calls to exercise the command decoder
-and event references. These tests run without a VM and do not measure game FPS.
+and event references. On Apple Silicon it also checks feedback publication
+with a controlled clock, including forced reads, multiple pending entries,
+concurrent rings, and fence updates. An idle single ring can probe one
+pending four-byte query halfway between regular polls for its first 500 µs.
+A failed probe leaves the original polling deadline in place. These tests
+run without a VM and do not measure game FPS.
 
 ## Running the VM lifecycle tests
 
